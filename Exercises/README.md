@@ -5,7 +5,8 @@
 > [`50cb17454`](https://github.com/vortexgpgpu/vortex/commit/50cb17454); its Setup says how to check it out.
 > Assignment 12 needs the texture unit's software model, on `master` at commit
 > [`8554c4889`](https://github.com/vortexgpgpu/vortex/commit/8554c4889); its Setup says how to check it out.
-> Assignment 13 runs Assignment 12 on an AMD Kria KV260 board, at the same commit.
+> Assignment 13 runs Assignment 12 on an AMD Kria KV260 board, at commit
+> [`5263e9770`](https://github.com/vortexgpgpu/vortex/commit/5263e9770); its §3 says how to check it out.
 
 Thirteen hands-on assignments, grouped by topic. Each one is self-contained. Pick a category
 that matches your interests, or follow the numbers.
@@ -68,12 +69,10 @@ git apply <path-to-this-repo>/Exercises/patches/<patch>
 | 10 | [Async tile staging with DXA](assignment10.md) | an sgemm that stages tiles with async copies and barriers | SimX | 2 h |
 | 11 | [Ray-tracing unit performance analysis](assignment11.md) | a BVH-width and RTU-sizing study | SimX | 2 h |
 | 12 | [Neural texture on the tensor core](assignment12.md) | an MLP texture decoder on the tensor core, rendered through the texture unit | SimX | 2.5 h |
-| 13 | [Neural texture on the AMD Kria KV260](assignment13.md) | Assignment 12 on an FPGA board: board vs SimX, decode-or-magnify measured on hardware | KV260 board (+ SimX) | 2 h (+1 h board setup) |
+| 13 | [Neural texture on the AMD Kria KV260](assignment13.md) | Assignment 12 on an FPGA board: the `tx8` image from source to bitstream, board vs SimX, decode-or-magnify measured on hardware | KV260 board (+ SimX) | 2 h (+1 h board setup, +35 min image build) |
 
 ## Tools
 
-- [`tools/kria_compute_overlay.py`](tools/kria_compute_overlay.py) — removes the DisplayPort link
-  from a Kria image's device-tree overlay, for compute on a stock board (Assignment 13).
 - [`tools/plot_perf.py`](tools/plot_perf.py) — plots the `PERF:` lines of several runs as a bar
   chart (`python3 tools/plot_perf.py base=base.log new=new.log -o out.png`).
 - [`expected/`](expected/) — the figures and tables each assignment's *Expected results* section
