@@ -18,10 +18,13 @@ replaced by a 3-layer MLP:
 (u, v) ─► 16 Fourier features ─► Linear 16→H + ReLU ─► Linear H→H + ReLU ─► Linear H→3 ─► RGB
 ```
 
-| Hidden width H | Parameters | Weights (16-bit) | Compression vs RGB8 |
-|---|---|---|---|
-| 16 | 595 | 1,190 B | 10.3× |
-| 32 | 1,699 | 3,398 B | 3.6× |
+| Hidden width H | Parameters | At 16 bits each | Compression vs RGB8 | As the test stores them | Compression vs RGB8 |
+|---|---:|---:|---:|---:|---:|
+| 16 | 595 | 1,190 B | 10.3× | 1,728 B | 7.1× |
+| 32 | 1,699 | 3,398 B | 3.6× | 4,416 B | 2.8× |
+
+The test stores the weights in bf16, padded to whole tensor-core tiles (the 3-wide output layer
+takes a full 16-wide tile), and the biases in fp32.
 
 The **features** are `2u−1, 2v−1` plus `sin`/`cos` of `u` and `v` at several frequencies
 (`nt_make_features` in `neural_tex_math.h`). They let a small network represent detail it could
@@ -129,7 +132,7 @@ extension buys by removing it.
 
 ### Step 1: Run the scalar baseline
 
-The scalar path evaluates the same quantized network with plain fp32 FMAs, one pixel per thread.
+The scalar path evaluates the network with the same quantized weights but fp32 activations, with plain fp32 FMAs, one pixel per thread.
 It is what the test compiles for a GPU without a tensor core, so run it on the KV260 GPU with the
 tensor core removed (`blackbox.sh` rebuilds SimX for it):
 
@@ -347,7 +350,7 @@ From left to right: the source image (512×512 crop), the 64×64 destination the
 to reproduce, and the image decoded **on Vortex** with H = 16 and H = 32. At H = 16 the network
 only hints at a face; at H = 32 the face appears.
 
-All numbers below are SimX cycles at Vortex `8554c4889`, with the configuration of the Setup
+All cycle numbers below are SimX cycles at Vortex `8554c4889`, with the configuration of the Setup
 (1 core × 4 warps × 8 threads). Each kernel's cycles come from the `kernel …` lines.
 
 ![Every evaluation point of this assignment in one figure: the decode paths and the TCU × TEX ablation as decode + render cycles, and the magnification sweep](expected/a12/evaluation.png)
@@ -419,21 +422,23 @@ Frame cycles (64×64 decode + 256×256 render), and the speedup over the GPU wit
 | **TCU off** | 8,892,836 (1.82×) | 16,208,173 (1.00×) |
 
 Every render matches the TEX model exactly (0 of 65,536 pixels differ), with the unit and with the
-software sampler, and the PSNR is the same on all four machines. Per kernel:
+software sampler. The PSNR is the same on all four machines at H = 16 (27.91 dB); at H = 32 the
+two tensor-core machines give 29.37 dB and the two scalar ones 29.38 dB (bf16 vs fp32
+activations). Per kernel:
 
-| TCU | TEX | Decode path | Render path | Decode H=16 | Decode H=32 | Render 256² |
-|---|---|---|---|---:|---:|---:|
-| on | on | tensor core | texture unit | 2,683,927 | 4,457,574 | 1,868,768 |
-| on | off | tensor core | `gfx_sw` on the cores | 2,457,829 | 4,147,395 | 9,173,304 |
-| off | on | scalar fp32 | texture unit | 2,905,589 | 7,024,028 | 1,868,792 |
-| off | off | scalar fp32 | `gfx_sw` on the cores | 2,906,116 | 7,023,407 | 9,183,114 |
+| TCU | TEX | Decode path | Render path | Decode H=16 | Render 256², H=16 | Decode H=32 | Render 256², H=32 |
+|---|---|---|---|---:|---:|---:|---:|
+| on | on | tensor core | texture unit | 2,683,927 | 1,868,768 | 4,457,574 | 1,868,799 |
+| on | off | tensor core | `gfx_sw` on the cores | 2,457,829 | 9,173,304 | 4,147,395 | 9,183,801 |
+| off | on | scalar fp32 | texture unit | 2,905,589 | 1,868,792 | 7,024,028 | 1,868,808 |
+| off | off | scalar fp32 | `gfx_sw` on the cores | 2,906,116 | 9,183,114 | 7,023,407 | 9,184,766 |
 
 The texture unit renders 4.9× faster than the software sampler on the cores; the render does not
 change with H. The tensor core speeds up the decode 1.08× at H = 16 and 1.58× at H = 32 with the
 texture unit present, and 1.18× and 1.69× without it (Question 8).
 
 What each unit costs, from Beacon's estimate of the Vortex block for the KV260 (`xck26`) at
-Vortex `5263e9770` (Vivado's routed LUT counts run about 0.86–0.88× of these):
+Vortex `5263e9770`. Beacon estimates the Vortex block alone; in the routed KV260 image, Vivado counts 0.87× of Beacon's LUTs for the same block (73,679 vs 84,930):
 
 | TCU | TEX | LUTs | BRAM (36 Kb) | DSPs | Deepest path (logic levels) |
 |---|---|---:|---:|---:|---:|
@@ -442,7 +447,7 @@ Vortex `5263e9770` (Vivado's routed LUT counts run about 0.86–0.88× of these)
 | off | on | 69,979 | 59.5 | 65 | 13 |
 | off | off | 58,916 | 50.5 | 41 | 13 |
 
-The tensor core costs about 14,950 LUTs and 32 DSPs; the texture unit about 11,060 LUTs, 24 DSPs
+The tensor core costs about 14,950 LUTs and 32 DSPs; the texture unit about 11,065 LUTs, 24 DSPs
 and 9 BRAMs. Together they add 44% to the block.
 
 Plot your own runs with `python3 $TUTORIAL/Exercises/tools/plot_perf.py label=run.log … -o out.png`.
@@ -473,12 +478,12 @@ Plot your own runs with `python3 $TUTORIAL/Exercises/tools/plot_perf.py label=ru
    hardware fp32→fp16 instruction?
 4. Doubling H from 16 to 32 costs 1.69× the cycles on the tensor core and 2.42× on the scalar path.
    Explain the difference from how each path scales with the layer width.
-5. The network stores 1,190 bytes instead of 12,288. At what image size, network size and decode
+5. The network stores 1,728 bytes instead of 12,288 (1,190 at 16 bits per parameter, unpadded). At what image size, network size and decode
    cost would a neural texture beat a block-compressed texture (e.g. 4 bits per texel) on memory
    traffic and on quality?
 6. **Decode small, magnify with TEX.** In Step 8 the texture unit makes 16× the decode's pixels in
    fewer cycles than the decode. Run the decoder directly at the render size (`-w 256 -h 256`,
-   no `TEX`) and compare its kernel cycles with the 64×64 decode plus the 256×256 render. When is
+   no `RENDER`) and compare its kernel cycles with the 64×64 decode plus the 256×256 render. When is
    decoding small and magnifying with the texture unit the better design, and when is decoding
    every output pixel worth its cost? Think about how each cost grows with the output size, and
    about a texture seen at many sizes in one frame. What does magnification cost in image quality?
