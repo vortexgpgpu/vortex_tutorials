@@ -274,10 +274,10 @@ run scalar_h16 -w 64 -h 64      # Step 1 (the kernel leaves the tensor core idle
 run tcu_h16    -w 64 -h 64      # Steps 2-5, your layer_tcu
 run scalar_h32 -w 64 -h 64      # Step 6
 run tcu_h32    -w 64 -h 64
-run fp16_h16   -w 64 -h 64      # Step 8 (optional)
+run fp16_h16   -w 64 -h 64      # Step 7 (optional)
 ```
 
-**Step 7: render through the texture unit** (Assignment 12's texture step). Your binding of the
+**Step 8: render through the texture unit** (Assignment 12's Part B). Your binding of the
 decode output to texture stage 0 and your `kernel_render` run on the board's texture unit, at
 256×256. The test checks every pixel against the software model of the texture unit
 (`gfx_sw::tex_sample_sw_layer`), which must match exactly.
@@ -287,7 +287,7 @@ run tex_h16 -w 64 -h 64 -r 256
 run tex_h32 -w 64 -h 64 -r 256
 ```
 
-**Step 9: evaluate the hardware extensions** (Assignment 12's Step 9). The board has one image,
+**Step 9: the hardware-extension ablation** (Assignment 12's Part C). The board has one image,
 the `tx8` GPU with both units. A variant built without an extension leaves that unit idle: its
 kernel decodes with scalar FMAs, or samples with the software sampler on the cores. So the board
 measures what each unit buys in time on this chip. What it costs in area comes from Assignment 12's
@@ -338,7 +338,7 @@ instruction count is identical. The SimX cycles are listed next to the board's f
 | TCU bf16 decode | 32 | 1,568,833 | 4,611,965 | 23.1 ms | 4,455,746 | +3.5 % |
 | TCU decode, `RENDER=1` build | 32 | 1,929,297 (both kernels) | 4,607,010 | 23.0 ms | 4,457,574 | +3.4 % |
 | TEX render 256² | 32 |  | 1,743,912 | 8.7 ms | 1,868,821 | −6.7 % |
-| TCU fp16 decode (Assignment 12 Step 8) | 16 | 1,814,859 | 5,972,810 | 29.9 ms | 5,795,971 | +3.1 % |
+| TCU fp16 decode (Assignment 12 Step 7) | 16 | 1,814,859 | 5,972,810 | 29.9 ms | 5,795,971 | +3.1 % |
 
 PSNR is 27.91 dB at H = 16 (27.92 dB fp16) and 29.37 dB at H = 32 (29.38 dB scalar), on both.
 The decode matched the CPU model exactly (`0/255`) and the render matched the texture-unit model

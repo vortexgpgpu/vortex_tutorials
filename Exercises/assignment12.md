@@ -1,7 +1,7 @@
 # Assignment 12: Neural Texture on the Tensor Core
 
 > Targets Vortex `master` at commit [`8554c4889`](https://github.com/vortexgpgpu/vortex/commit/8554c4889).
-> Step 7 needs the texture unit's current `vx_tex` encoding and its software model
+> Step 8 needs the texture unit's current `vx_tex` encoding and its software model
 > (`sw/common/gfx_sw.h`); v3.0 has an older `vx_tex` encoding and no `gfx_sw.h`.
 
 ## Background
@@ -56,7 +56,7 @@ GPU's **texture unit (TEX)** can sample it like any other: a kernel thread passe
 `vx_tex` ([`vx_graphics.h`](https://github.com/vortexgpgpu/vortex/blob/8554c4889/sw/kernel/include/vx_graphics.h)),
 and the unit fetches the neighboring texels through its own cache, filters them and returns one
 RGBA8 texel. The host describes the texture (address, size, format, wrap mode, filter) in the
-unit's device configuration registers (DCRs). In Step 7 the texture unit renders the decoded
+unit's device configuration registers (DCRs). In Step 8 the texture unit renders the decoded
 image at 256×256 with bilinear filtering. The tensor core decodes 4,096 pixels; the texture unit
 then produces 65,536 from them.
 
@@ -125,7 +125,7 @@ extension buys by removing it.
 > `blackbox.sh` rebuilds the app when `--perf` is on, and only the environment survives that
 > rebuild.
 
-## Part A: The tensor-core decoder (SimX)
+## Part A: The tensor-core decoder
 
 ### Step 1: Run the scalar baseline
 
@@ -209,7 +209,21 @@ WEIGHTS=neural_tex_weights_h32.h ./ci/blackbox.sh --driver=simx --app=neural_tex
 # and the same without the tensor core: CONFIGS="$BASE $EXT_TEX" WEIGHTS=neural_tex_weights_h32.h
 ```
 
-### Step 7: Render through the texture unit
+### Step 7 (optional): fp16 activations
+
+`-DNEURAL_TEX_FP16` switches the activations from bf16 to fp16 (H = 16, tensor-core path).
+Rebuild, run, and explain the result (Question 3):
+
+```bash
+export CONFIGS="$CONFIGS -DNEURAL_TEX_FP16"
+make -C tests/regression/neural_tex clean && make -C tests/regression/neural_tex
+./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64"
+export CONFIGS="${CONFIGS% -DNEURAL_TEX_FP16}"   # back to bf16
+```
+
+## Part B: Render through the texture unit
+
+### Step 8: Render through the texture unit
 
 `RENDER=1` adds a second pass. After the decode, the host binds the decoded 64×64 image to TEX
 stage 0 and launches `kernel_render` on a 256×256 grid, one thread per output pixel. Every
@@ -266,40 +280,33 @@ the 256×256 image to `tests/regression/neural_tex/neural_tex_render.ppm`. The `
 cover both passes. The host also prints each kernel's own cost:
 
 ```
-kernel decode 64x64: <cycles> cycles = <ms> ms at <MHz> MHz
-kernel render 256x256: <cycles> cycles = <ms> ms at <MHz> MHz
+kernel decode 64x64: <cycles> cycles ...
+kernel render 256x256: <cycles> cycles ...
 ```
 
 The host reads each core's cycle counter (`VX_CSR_MCYCLE`, through `vx_device_mpm_query`) before
 and after each launch. A counter advances only while its core is busy, so the difference is that
-kernel's device cycles; with several cores, the busiest one's. The time is those cycles at the device clock (`VX_CAPS_CLOCK_RATE`):
-the kernel's execution time on the GPU, not the host's wall time. Every run prints the decode
-line; `RENDER=1` runs also print the render line. On SimX the clock is the simulator's default of
-400 MHz, so the printed ms do not match any real device. The tables below convert the cycles at
-the KV260 image's 200 MHz kernel clock instead.
+kernel's device cycles; with several cores, the busiest one's. Every run prints the decode line;
+`RENDER=1` runs also print the render line. This assignment measures cycles only: the line's
+time is for real hardware (Assignment 13).
 
 The render pass accepts only power-of-two texture sizes, so keep `-w`/`-h` at powers of two;
 `-r` can be any size.
 
-### Step 8 (optional): fp16 activations
+## Part C: Hardware-extension ablation (TCU on/off × TEX on/off)
 
-`-DNEURAL_TEX_FP16` switches the activations from bf16 to fp16 (H = 16, tensor-core path).
-Rebuild, run, and explain the result (Question 3):
+### Step 9: Turn each extension on and off
 
-```bash
-export CONFIGS="$CONFIGS -DNEURAL_TEX_FP16"
-make -C tests/regression/neural_tex clean && make -C tests/regression/neural_tex
-./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64"
-export CONFIGS="${CONFIGS% -DNEURAL_TEX_FP16}"   # back to bf16
-```
+The tensor core and the texture unit cost area. Measure what each one buys with an ablation: the
+same source on all four combinations of the two units.
 
-### Step 9: Evaluate the hardware extensions
+| | TEX on | TEX off |
+|---|---|---|
+| **TCU on** | the KV260 GPU: tensor-core decode, texture-unit render | tensor-core decode, software sampler on the cores |
+| **TCU off** | scalar decode, texture-unit render | scalar decode, software sampler on the cores |
 
-The tensor core and the texture unit cost area. Measure what each one buys by running the same
-source on four machines: the KV260 GPU, the same GPU without the tensor core, without the texture
-unit, and without both. The cores, warps, threads, FPU and SFU stay the same. Each run decodes
-64×64, then renders 256×256, so it shows both extensions at once. `blackbox.sh` rebuilds SimX for
-each machine:
+The cores, warps, threads, FPU and SFU stay the same. Each run decodes 64×64, then renders
+256×256, so it exercises both units at once. `blackbox.sh` rebuilds SimX for each machine:
 
 ```bash
 for m in "tcu_tex|$BASE $EXT_TCU $EXT_TEX" "tcu|$BASE $EXT_TCU" "tex|$BASE $EXT_TEX" "none|$BASE"; do
@@ -314,12 +321,12 @@ export CONFIGS="$BASE $EXT_TCU $EXT_TEX"   # back to the KV260 GPU
 ```
 
 Then do the same at H = 32 (`WEIGHTS=neural_tex_weights_h32.h`). Every run must pass, and on
-every machine the render must match the TEX software model exactly. Fill in the matrix: decode
-and render cycles, the frame (both kernels) at 200 MHz, and the speedup over the machine without
-either extension. Use the area table under *Expected results* to weigh each speedup against what
-the unit costs (Questions 7 and 8).
+every machine the render must match the TEX software model exactly. Fill in the 2×2 matrix for
+each H: the decode and render cycles, the frame's cycles (both kernels), and the speedup over the
+machine with neither unit. Use the area table under *Expected results* to weigh each speedup
+against what the unit costs (Questions 7 and 8).
 
-### Retraining (optional)
+## Retraining (optional)
 
 The weight headers are generated by `train_mlp.py` (numpy and Pillow; about 10–20 s of CPU):
 
@@ -340,28 +347,29 @@ From left to right: the source image (512×512 crop), the 64×64 destination the
 to reproduce, and the image decoded **on Vortex** with H = 16 and H = 32. At H = 16 the network
 only hints at a face; at H = 32 the face appears.
 
-All numbers below are from SimX at Vortex `8554c4889`, with the KV260 configuration of the Setup
-(1 core × 4 warps × 8 threads). Each kernel's cycles come from the `kernel …` lines. Its time is
-those cycles at the KV260 image's 200 MHz kernel clock (ms = cycles / 200,000): the kernel's
-execution time on that FPGA, not host wall time. SimX prints its times at its own default clock
-of 400 MHz; ignore them and convert the cycles.
+All numbers below are SimX cycles at Vortex `8554c4889`, with the configuration of the Setup
+(1 core × 4 warps × 8 threads). Each kernel's cycles come from the `kernel …` lines.
 
-**Decode**, 64×64 pixels. These runs have one kernel, so its cycles are the run's cycles:
+### Part A: decode
 
-| Path | H | Instructions | Cycles | IPC | Kernel time (200 MHz) | PSNR | Device vs CPU | Cycles vs scalar |
-|---|---|---:|---:|---:|---:|---:|---|---|
-| scalar fp32 | 16 | 974,455 | 2,905,051 | 0.335 | 14.525 ms | 27.91 dB | 0/255 | 1.00× |
-| **TCU bf16** | 16 | 878,168 | 2,642,005 | 0.332 | 13.210 ms | 27.91 dB | 0/255 | **1.10× faster** |
-| TCU fp16 | 16 | 1,814,859 | 5,795,971 | 0.313 | 28.980 ms | 27.92 dB | 0/255 | 2.00× slower |
-| scalar fp32 | 32 | 2,465,508 | 7,023,483 | 0.351 | 35.117 ms | 29.38 dB | 0/255 | 1.00× |
-| **TCU bf16** | 32 | 1,568,833 | 4,455,746 | 0.352 | 22.279 ms | 29.37 dB | 0/255 | **1.58× faster** |
+64×64 pixels. These runs have one kernel, so its cycles are the run's cycles:
 
-**Decode + TEX render** (Step 7, `RENDER=1`), a 64×64 TCU bf16 decode, then a 256×256 render:
+| Path | H | Instructions | Cycles | IPC | PSNR | Device vs CPU | Cycles vs scalar |
+|---|---|---:|---:|---:|---:|---|---|
+| scalar fp32 | 16 | 974,455 | 2,905,051 | 0.335 | 27.91 dB | 0/255 | 1.00× |
+| **TCU bf16** | 16 | 878,168 | 2,642,005 | 0.332 | 27.91 dB | 0/255 | **1.10× faster** |
+| TCU fp16 | 16 | 1,814,859 | 5,795,971 | 0.313 | 27.92 dB | 0/255 | 2.00× slower |
+| scalar fp32 | 32 | 2,465,508 | 7,023,483 | 0.351 | 29.38 dB | 0/255 | 1.00× |
+| **TCU bf16** | 32 | 1,568,833 | 4,455,746 | 0.352 | 29.37 dB | 0/255 | **1.58× faster** |
 
-| H | Instructions (both kernels) | Cycles (both kernels) | Decode kernel (200 MHz) | Render kernel (200 MHz) | Render vs TEX model |
+### Part B: render through the texture unit
+
+A 64×64 TCU bf16 decode, then a 256×256 render (`RENDER=1`):
+
+| H | Instructions (both kernels) | Cycles (both kernels) | Decode kernel cycles | Render kernel cycles | Render vs TEX model |
 |---|---:|---:|---:|---:|---|
-| 16 | 1,238,632 | 4,552,695 | 2,683,927 cycles = 13.420 ms | 1,868,768 cycles = 9.344 ms | 0 of 65,536 pixels differ |
-| 32 | 1,929,297 | 6,326,373 | 4,457,574 cycles = 22.288 ms | 1,868,799 cycles = 9.344 ms | 0 of 65,536 pixels differ |
+| 16 | 1,238,632 | 4,552,695 | 2,683,927 | 1,868,768 | 0 of 65,536 pixels differ |
+| 32 | 1,929,297 | 6,326,373 | 4,457,574 | 1,868,799 | 0 of 65,536 pixels differ |
 
 The render adds 360,464 instructions at both widths: it does not depend on the network. The
 render kernel makes 16× the decode's pixels in fewer cycles, about 28.5 cycles per pixel against
@@ -379,42 +387,53 @@ unit's 256×256 bilinear render of it, and the same pair at H = 32.
 R×R. The direct rows run the decoder alone at the output size (`-w N -h N`, no `RENDER`); at
 128×128 and 256×256 its device-vs-CPU check passes with a largest difference of 1/255.
 Render-kernel cycles are the total minus the 2,683,927-cycle decode, which is the same in every
-`RENDER=1` run. Times are at 200 MHz.
+`RENDER=1` run.
 
 | Output | TEX path: total cycles | Render kernel | Direct TCU decode: cycles | Direct / TEX |
 |---|---:|---:|---:|---:|
-| 64×64 | 2,792,606 (13.963 ms) | 108,679 | 2,642,005 (13.210 ms) | 0.95× |
-| 128×128 | 3,151,863 (15.759 ms) | 467,936 | 10,627,537 (53.138 ms) | 3.37× |
-| 256×256 | 4,552,695 (22.763 ms) | 1,868,768 | 42,346,926 (211.735 ms) | 9.30× |
-| 512×512 | 10,156,023 (50.780 ms) | 7,472,096 | — | — |
-| 1024×1024 | 32,569,335 (162.847 ms) | 29,885,408 | — | — |
+| 64×64 | 2,792,606 | 108,679 | 2,642,005 | 0.95× |
+| 128×128 | 3,151,863 | 467,936 | 10,627,537 | 3.37× |
+| 256×256 | 4,552,695 | 1,868,768 | 42,346,926 | 9.30× |
+| 512×512 | 10,156,023 | 7,472,096 | — | — |
+| 1024×1024 | 32,569,335 | 29,885,408 | — | — |
 
-**Extension matrix** (Step 9). The same source on the KV260 GPU with and without each
-extension. Each run is a 64×64 decode and a 256×256 render; every render matches the TEX model
-exactly (0 of 65,536 pixels differ), and the PSNR is the same on all four machines.
+### Part C: hardware-extension ablation
 
-| Machine | Decode path | Render path | Decode H=16 | Render 256² | Frame H=16 (200 MHz) | vs neither | Frame H=32 (200 MHz) | vs neither |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| TCU + TEX (KV260) | tensor core | texture unit | 2,683,927 | 1,868,768 | 4,552,695 = 22.763 ms | **2.66×** | 6,326,373 = 31.632 ms | **2.56×** |
-| TCU only | tensor core | `gfx_sw` on the cores | 2,457,829 | 9,173,304 | 11,631,133 = 58.156 ms | 1.04× | 13,331,196 = 66.656 ms | 1.22× |
-| TEX only | scalar fp32 | texture unit | 2,905,589 | 1,868,792 | 4,774,381 = 23.872 ms | 2.53× | 8,892,836 = 44.464 ms | 1.82× |
-| neither | scalar fp32 | `gfx_sw` on the cores | 2,906,116 | 9,183,114 | 12,089,230 = 60.446 ms | 1.00× | 16,208,173 = 81.041 ms | 1.00× |
+Frame cycles (64×64 decode + 256×256 render), and the speedup over the GPU with neither unit:
 
-At H = 32 the decodes are 4,457,574 (TCU + TEX), 4,147,395 (TCU only), 7,024,028 (TEX only) and
-7,023,407 (neither) cycles; the renders do not change with H. The texture unit renders 4.9× faster
-than the software sampler running on the cores. The tensor core speeds up the decode 1.08× at
-H = 16 and 1.58× at H = 32 on the KV260 GPU, and 1.18× and 1.69× on the GPU without the texture
-unit.
+| H = 16 | TEX on | TEX off |
+|---|---:|---:|
+| **TCU on** | 4,552,695 (**2.66×**) | 11,631,133 (1.04×) |
+| **TCU off** | 4,774,381 (2.53×) | 12,089,230 (1.00×) |
 
-What each extension costs, from Beacon's estimate of the Vortex block for the KV260 (`xck26`)
-at Vortex `5263e9770` (Vivado's routed LUT counts run about 0.86–0.88× of these):
+| H = 32 | TEX on | TEX off |
+|---|---:|---:|
+| **TCU on** | 6,326,373 (**2.56×**) | 13,331,196 (1.22×) |
+| **TCU off** | 8,892,836 (1.82×) | 16,208,173 (1.00×) |
 
-| Machine | LUTs | BRAM (36 Kb) | DSPs | Deepest path (logic levels) |
-|---|---:|---:|---:|---:|
-| TCU + TEX (KV260) | 84,930 | 59.5 | 97 | 17 |
-| TCU only | 73,863 | 50.5 | 73 | 17 |
-| TEX only | 69,979 | 59.5 | 65 | 13 |
-| neither | 58,916 | 50.5 | 41 | 13 |
+Every render matches the TEX model exactly (0 of 65,536 pixels differ), with the unit and with the
+software sampler, and the PSNR is the same on all four machines. Per kernel:
+
+| TCU | TEX | Decode path | Render path | Decode H=16 | Decode H=32 | Render 256² |
+|---|---|---|---|---:|---:|---:|
+| on | on | tensor core | texture unit | 2,683,927 | 4,457,574 | 1,868,768 |
+| on | off | tensor core | `gfx_sw` on the cores | 2,457,829 | 4,147,395 | 9,173,304 |
+| off | on | scalar fp32 | texture unit | 2,905,589 | 7,024,028 | 1,868,792 |
+| off | off | scalar fp32 | `gfx_sw` on the cores | 2,906,116 | 7,023,407 | 9,183,114 |
+
+The texture unit renders 4.9× faster than the software sampler on the cores; the render does not
+change with H. The tensor core speeds up the decode 1.08× at H = 16 and 1.58× at H = 32 with the
+texture unit present, and 1.18× and 1.69× without it (Question 8).
+
+What each unit costs, from Beacon's estimate of the Vortex block for the KV260 (`xck26`) at
+Vortex `5263e9770` (Vivado's routed LUT counts run about 0.86–0.88× of these):
+
+| TCU | TEX | LUTs | BRAM (36 Kb) | DSPs | Deepest path (logic levels) |
+|---|---|---:|---:|---:|---:|
+| on | on | 84,930 | 59.5 | 97 | 17 |
+| on | off | 73,863 | 50.5 | 73 | 17 |
+| off | on | 69,979 | 59.5 | 65 | 13 |
+| off | off | 58,916 | 50.5 | 41 | 13 |
 
 The tensor core costs about 14,950 LUTs and 32 DSPs; the texture unit about 11,060 LUTs, 24 DSPs
 and 9 BRAMs. Together they add 44% to the block.
@@ -430,7 +449,7 @@ Plot your own runs with `python3 $TUTORIAL/Exercises/tools/plot_perf.py label=ru
   and the feature count must stay a multiple of `tileK`. Which buys more PSNR per cycle?
 - Decode the texture where it is used: in Assignment 11's ray-casting scene, evaluate the network
   at each hit point's `(u, v)` on a sphere instead of reading a stored texture. Compare the cost
-  with decoding once and sampling the result through the texture unit, as in Step 7.
+  with decoding once and sampling the result through the texture unit, as in Step 8.
 - Minify instead of magnify: render at `-r 16`, where a single level-0 bilinear sample skips
   most texels. Build the decoded texture's mip chain, point each `VX_DCR_TEX_MIPOFF(lod)` at its
   level, and pick the level in `kernel_render` (`<vx_tex_lod.h>`). Extend the host check to
@@ -452,7 +471,7 @@ Plot your own runs with `python3 $TUTORIAL/Exercises/tools/plot_perf.py label=ru
 5. The network stores 1,190 bytes instead of 12,288. At what image size, network size and decode
    cost would a neural texture beat a block-compressed texture (e.g. 4 bits per texel) on memory
    traffic and on quality?
-6. **Decode small, magnify with TEX.** In Step 7 the texture unit makes 16× the decode's pixels in
+6. **Decode small, magnify with TEX.** In Step 8 the texture unit makes 16× the decode's pixels in
    fewer cycles than the decode. Run the decoder directly at the render size (`-w 256 -h 256`,
    no `TEX`) and compare its kernel cycles with the 64×64 decode plus the 256×256 render. When is
    decoding small and magnifying with the texture unit the better design, and when is decoding

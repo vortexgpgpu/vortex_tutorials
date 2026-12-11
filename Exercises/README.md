@@ -68,7 +68,7 @@ git apply <path-to-this-repo>/Exercises/patches/<patch>
 |---|---|---|---|---|
 | 10 | [Async tile staging with DXA](assignment10.md) | an sgemm that stages tiles with async copies and barriers | SimX | 2 h |
 | 11 | [Ray-tracing unit performance analysis](assignment11.md) | a BVH-width and RTU-sizing study | SimX | 2 h |
-| 12 | [Neural texture on the tensor core](assignment12.md) | an MLP texture decoder on the tensor core, rendered through the texture unit | SimX | 2.5 h |
+| 12 | [Neural texture on the tensor core](assignment12.md) | an MLP texture decoder on the tensor core, rendered through the texture unit; a TCU/TEX on/off ablation | SimX | 2.5 h |
 | 13 | [Neural texture on the AMD Kria KV260](assignment13.md) | Assignment 12 on an FPGA board: the `tx8` image from source to bitstream, board vs SimX, decode-or-magnify measured on hardware | KV260 board (+ SimX) | 2 h (+1 h board setup, +35 min image build) |
 
 ## Tools
