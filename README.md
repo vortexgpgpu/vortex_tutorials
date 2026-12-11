@@ -6,7 +6,7 @@ You can also find more information about Vortex on our [homepage](https://vortex
 
 ## Tutorial Assignments
 
-Twelve hands-on assignments for Vortex v3.0, grouped into microarchitecture, debug and
+Thirteen hands-on assignments for Vortex v3.0, grouped into microarchitecture, debug and
 performance tools, programming models, and accelerators and graphics. See the
 [exercise index](Exercises/README.md).
 
