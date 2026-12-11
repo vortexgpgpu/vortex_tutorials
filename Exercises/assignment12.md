@@ -350,6 +350,13 @@ only hints at a face; at H = 32 the face appears.
 All numbers below are SimX cycles at Vortex `8554c4889`, with the configuration of the Setup
 (1 core × 4 warps × 8 threads). Each kernel's cycles come from the `kernel …` lines.
 
+![Every evaluation point of this assignment in one figure: the decode paths and the TCU × TEX ablation as decode + render cycles, and the magnification sweep](expected/a12/evaluation.png)
+
+Every run of Parts A–C. Left: each run's cycles, the decode kernel in blue and the render kernel
+in orange, with the speedup over scalar (Part A) or over the GPU with neither unit (Part C).
+Right: Part B's sweep, decoding 64×64 and magnifying with the texture unit against decoding
+every output pixel on the tensor core. The tables below hold the same numbers.
+
 ### Part A: decode
 
 64×64 pixels. These runs have one kernel, so its cycles are the run's cycles:
@@ -437,8 +444,6 @@ Vortex `5263e9770` (Vivado's routed LUT counts run about 0.86–0.88× of these)
 
 The tensor core costs about 14,950 LUTs and 32 DSPs; the texture unit about 11,060 LUTs, 24 DSPs
 and 9 BRAMs. Together they add 44% to the block.
-
-![Cycles and instructions per variant](expected/a12/perf.png)
 
 Plot your own runs with `python3 $TUTORIAL/Exercises/tools/plot_perf.py label=run.log … -o out.png`.
 
