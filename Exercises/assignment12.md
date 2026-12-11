@@ -1,6 +1,8 @@
 # Assignment 12: Neural Texture on the Tensor Core
 
-> Targets Vortex release [v3.0](https://github.com/vortexgpgpu/vortex/releases/tag/v3.0).
+> Targets Vortex `master` at commit [`8554c4889`](https://github.com/vortexgpgpu/vortex/commit/8554c4889).
+> Step 7 needs the texture unit's current `vx_tex` encoding and its software model
+> (`sw/common/gfx_sw.h`); v3.0 has an older `vx_tex` encoding and no `gfx_sw.h`.
 
 ## Background
 
@@ -35,7 +37,7 @@ H[TILE_M × N] = ReLU( X[TILE_M × K] · W[K × N] + b[N] )
 
 Each layer is a loop over `tileN`-wide column blocks of the output and `tileK`-deep slices of
 the input, using the WMMA-style API in
-[`vx_tensor.h`](https://github.com/vortexgpgpu/vortex/blob/v3.0/sw/kernel/include/vx_tensor.h#L160)
+[`vx_tensor.h`](https://github.com/vortexgpgpu/vortex/blob/8554c4889/sw/kernel/include/vx_tensor.h#L217)
 (`wmma_context`, `load_matrix_sync`, `mma_sync`, `store_matrix_sync`). Activations and weights are
 **bf16**, accumulation is **fp32**. Two tricks keep the kernel short:
 
@@ -46,24 +48,38 @@ the input, using the WMMA-style API in
   lane applies ReLU and converts its share of the elements back to 16-bit for the next layer's
   `A` operand.
 
-[`tests/regression/sgemm_tcu`](https://github.com/vortexgpgpu/vortex/blob/v3.0/tests/regression/sgemm_tcu)
+[`tests/regression/sgemm_tcu`](https://github.com/vortexgpgpu/vortex/blob/8554c4889/tests/regression/sgemm_tcu)
 shows the same API on a plain matrix multiplication.
+
+**Rendering through the texture unit.** The decoded 64×64 image is an ordinary texture. The
+GPU's **texture unit (TEX)** can sample it like any other: a kernel thread passes `(u, v)` to
+`vx_tex` ([`vx_graphics.h`](https://github.com/vortexgpgpu/vortex/blob/8554c4889/sw/kernel/include/vx_graphics.h)),
+and the unit fetches the neighboring texels through its own cache, filters them and returns one
+RGBA8 texel. The host describes the texture (address, size, format, wrap mode, filter) in the
+unit's device configuration registers (DCRs). In Step 7 the texture unit renders the decoded
+image at 256×256 with bilinear filtering. The tensor core decodes 4,096 pixels; the texture unit
+then produces 65,536 from them.
 
 ## Setup
 
-From the root of your Vortex v3.0 checkout (built in `build32/` as in the earlier
-assignments):
+The texture-unit step needs `master` at commit `8554c4889`. Check it out, apply the test
+app from the Vortex root, and build it out of tree:
 
 ```bash
+git clone --recursive https://github.com/vortexgpgpu/vortex.git && cd vortex
+git checkout 8554c4889 && git submodule update --init --recursive
 export VORTEX_HOME=$PWD                  # the Vortex root, used by the commands below
 git apply $TUTORIAL/Exercises/patches/a12_neural_tex.patch
-cd build32 && ../configure --xlen=32 --tooldir=$HOME/tools   # picks up the new test directory
+mkdir build32 && cd build32
+../configure --xlen=32 --tooldir=$HOME/tools
+./ci/toolchain_install.sh --all          # this commit pins a newer toolchain than v3.0
 ```
 
-All other commands run from `build32/` unless they `cd` elsewhere.
+`$TUTORIAL` is your checkout of this tutorial repository. All other commands run from
+`build32/` unless they `cd` elsewhere. Build the simulator and the runtime after you export
+`CONFIGS` below.
 
-`$TUTORIAL` is your checkout of this tutorial repository. The patch adds
-`tests/regression/neural_tex`:
+The patch adds `tests/regression/neural_tex`:
 
 | File | Provided | You write |
 |---|---|---|
@@ -71,18 +87,29 @@ All other commands run from `build32/` unless they `cd` elsewhere.
 | `assets/monalisa.png` | the source image (public domain) | — |
 | `neural_tex_weights.h`, `neural_tex_weights_h32.h` | trained weights for H = 16 and 32 | — |
 | `neural_tex_math.h`, `neural_tex_fp16.h` | features, 16-bit packing | — |
-| `main.cpp` | host: upload weights, launch, check against a CPU model, PSNR, image out | `lmem_size` |
-| `kernel.cpp` | features, output packing, the scalar baseline (`SCALAR=1`) | `layer_tcu`, local-memory layout |
+| `main.cpp` | host: upload weights, launch, check against a CPU model, PSNR, image out; the TEX render launch and its check against the TEX software model (`TEX=1`) | `lmem_size`, the TEX binding |
+| `kernel.cpp` | features, output packing, the scalar baseline (`SCALAR=1`) | `layer_tcu`, local-memory layout, `kernel_render` |
 
-All runs below use 8 threads per warp, so the bf16 tile is M×N×K = 8×8×16:
+All runs below use the GPU of the Vortex image for the **AMD Kria KV260** board, the
+configuration that fits that board's FPGA: one core, 4 warps of 8 threads, the tensor core,
+the texture unit without its block-compressed-format extension, 4 FPU lanes with shared
+divide/square-root units, and one SFU lane. With 8 threads per warp the bf16 tile is
+M×N×K = 8×8×16. (Assignment 13 runs this same test on the board.)
 
 ```bash
-export CONFIGS="-DVX_CFG_NUM_THREADS=8 -DVX_CFG_EXT_TCU_ENABLE"
+export CONFIGS="-DVX_CFG_NUM_THREADS=8 -DVX_CFG_EXT_TCU_ENABLE -DVX_CFG_NUM_FPU_LANES=4 \
+  -DVX_CFG_FDIV_PE_RATIO=4 -DVX_CFG_FSQRT_PE_RATIO=4 -DVX_CFG_EXT_TEX_ENABLE \
+  -DVX_CFG_EXT_TEX_FMT_DISABLE -DVX_CFG_NUM_SFU_LANES=1"
+make -s third_party && make -s -C sw/kernel
+make -s -C sim/simx && make -s -C sw/runtime/stub && make -s -C sw/runtime/simx
 ```
 
-> `SCALAR` and `WEIGHTS` select variants of the test. Pass them as **environment variables** (as
-> below), not as `make` arguments: `blackbox.sh` rebuilds the app when `--perf` is on, and only
-> the environment survives that rebuild.
+Only SimX is needed here, so build these targets rather than a full `make -s`. `blackbox.sh`
+rebuilds the simulator itself when `CONFIGS` changes.
+
+> `SCALAR`, `WEIGHTS` and `TEX` select variants of the test. Pass them as **environment
+> variables** (as below), not as `make` arguments: `blackbox.sh` rebuilds the app when `--perf`
+> is on, and only the environment survives that rebuild.
 
 ## Part A: The tensor-core decoder (SimX)
 
@@ -166,16 +193,84 @@ WEIGHTS=neural_tex_weights_h32.h ./ci/blackbox.sh --driver=simx --app=neural_tex
 # and the same with SCALAR=1 WEIGHTS=neural_tex_weights_h32.h
 ```
 
-### Step 7 (optional): fp16 activations
+### Step 7: Render through the texture unit
+
+`TEX=1` adds a second pass. After the decode, the host binds the decoded 64×64 image to TEX
+stage 0 and launches `kernel_render` on a 256×256 grid, one thread per output pixel. Every
+thread samples the texture at its pixel center with `vx_tex`; the texture unit filters
+bilinearly between the four nearest texels. The host then samples the same texture with the
+unit's software model (`gfx_sw::tex_sample_sw_layer`) and compares every rendered pixel. The
+match must be exact. This step needs your decoder from Steps 3–5: the texture unit samples
+whatever the decode wrote.
+
+Build and run the handout render pass:
+
+```bash
+make -C tests/regression/neural_tex clean
+TEX=1 make -C tests/regression/neural_tex
+TEX=1 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64 -r 256"
+```
+
+The decode still passes, but the run ends in `FAILED!` with `render vs TEX model: 65536 of 65536
+pixels differ`: `kernel_render` writes nothing yet, so every device pixel reads `0xbaadf00d`,
+SimX's fill pattern for memory nobody wrote. Fill in the two TODOs:
+
+1. **The TEX binding** in `main.cpp`. Write the stage-0 registers with
+   `vx_enqueue_dcr_write`: select the stage (`VX_DCR_TEX_STAGE`), then the size (`DIM`,
+   `width | height << 16`), the format (`VX_TEX_FORMAT_A8R8G8B8`: the decode's one 32-bit word
+   per pixel), clamp wrapping in `u` and `v`, the bilinear filter, the base address
+   (`kernel_arg.dst_addr` in 64-byte units), a zero border color and layer stride, and every
+   mip offset `VX_DCR_TEX_MIPOFF(0 … VX_TEX_LOD_MAX)` (one level, so all 0). The texture unit
+   reads the decode output in place: there is no copy and no format conversion.
+2. **`kernel_render`** in `kernel.cpp`. Find the thread's output pixel `(gx, gy)` in the 2D
+   grid and return if it is outside `out_width × out_height`. Texture coordinates are fixed
+   point, with `TEX_FXD_FRAC` fraction bits; `deltaX` and `deltaY` are one output pixel's step.
+   The pixel center is `u = deltaX/2 + deltaX·gx` (the same for `v`). Call
+   `vortex::graphics::vx_tex(0, u, v, 0)` (stage 0, level 0) and store the texel to `out_addr`.
+
+If the render still reads `0xbaadf00d` everywhere once `kernel_render` is written, the binding is
+missing: an unbound stage samples address 0, which nothing has written.
+
+Rebuild and run with H = 16 and H = 32:
+
+```bash
+make -C tests/regression/neural_tex clean && TEX=1 make -C tests/regression/neural_tex
+TEX=1 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64 -r 256"
+make -C tests/regression/neural_tex clean
+TEX=1 WEIGHTS=neural_tex_weights_h32.h make -C tests/regression/neural_tex
+TEX=1 WEIGHTS=neural_tex_weights_h32.h ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64 -r 256"
+```
+
+Each run must print `render vs TEX model: 0 of 65536 pixels differ` and `PASSED!`, and writes
+the 256×256 image to `tests/regression/neural_tex/neural_tex_render.ppm`. The `PERF:` counters
+cover both passes. The host also prints each kernel's own cost:
+
+```
+kernel decode 64x64: <cycles> cycles = <ms> ms at <MHz> MHz
+kernel render 256x256: <cycles> cycles = <ms> ms at <MHz> MHz
+```
+
+The host reads the core's cycle counter (`VX_CSR_MCYCLE`, through `vx_device_mpm_query`) before
+and after each launch. The counter advances only while the core is busy, so the difference is
+that kernel's device cycles. The time is those cycles at the device clock (`VX_CAPS_CLOCK_RATE`):
+the kernel's execution time on the GPU, not the host's wall time. Every run prints the decode
+line; `TEX=1` runs also print the render line. On SimX the clock is the simulator's default of
+400 MHz, so the printed ms do not match any real device. The tables below convert the cycles at
+the KV260 image's 200 MHz kernel clock instead.
+
+The render pass accepts only power-of-two texture sizes, so keep `-w`/`-h` at powers of two;
+`-r` can be any size.
+
+### Step 8 (optional): fp16 activations
 
 `-DNEURAL_TEX_FP16` switches the activations from bf16 to fp16 (H = 16, tensor-core path).
 Rebuild, run, and explain the result (Question 3):
 
 ```bash
-export CONFIGS="-DVX_CFG_NUM_THREADS=8 -DVX_CFG_EXT_TCU_ENABLE -DNEURAL_TEX_FP16"
+export CONFIGS="$CONFIGS -DNEURAL_TEX_FP16"
 make -C tests/regression/neural_tex clean && make -C tests/regression/neural_tex
 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64"
-export CONFIGS="-DVX_CFG_NUM_THREADS=8 -DVX_CFG_EXT_TCU_ENABLE"   # back to bf16
+export CONFIGS="${CONFIGS% -DNEURAL_TEX_FP16}"   # back to bf16
 ```
 
 ### Retraining (optional)
@@ -199,15 +294,54 @@ From left to right: the source image (512×512 crop), the 64×64 destination the
 to reproduce, and the image decoded **on Vortex** with H = 16 and H = 32. At H = 16 the network
 only hints at a face; at H = 32 the face appears.
 
-SimX, 1 core × 4 warps × 8 threads, 64×64 pixels:
+All numbers below are from SimX at Vortex `8554c4889`, with the KV260 configuration of the Setup
+(1 core × 4 warps × 8 threads). Each kernel's cycles come from the `kernel …` lines. Its time is
+those cycles at the KV260 image's 200 MHz kernel clock (ms = cycles / 200,000): the kernel's
+execution time on that FPGA, not host wall time. SimX prints its times at its own default clock
+of 400 MHz; ignore them and convert the cycles.
 
-| Path | H | Instructions | Cycles | IPC | PSNR | Device vs CPU | Cycles vs scalar |
-|---|---|---:|---:|---:|---:|---|---|
-| scalar fp32 | 16 | 974,455 | 2,776,760 | 0.351 | 27.91 dB | 0/255 | 1.00× |
-| **TCU bf16** | 16 | 877,144 | 2,288,708 | 0.383 | 27.91 dB | 0/255 | **1.21× faster** |
-| TCU fp16 | 16 | 1,810,769 | 5,143,914 | 0.352 | 27.92 dB | 1/255 | 1.85× slower |
-| scalar fp32 | 32 | 2,466,020 | 6,854,773 | 0.360 | 29.38 dB | 0/255 | 1.00× |
-| **TCU bf16** | 32 | 1,569,857 | 3,874,914 | 0.405 | 29.37 dB | 0/255 | **1.77× faster** |
+**Decode**, 64×64 pixels. These runs have one kernel, so its cycles are the run's cycles:
+
+| Path | H | Instructions | Cycles | IPC | Kernel time (200 MHz) | PSNR | Device vs CPU | Cycles vs scalar |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| scalar fp32 | 16 | 974,455 | 2,905,051 | 0.335 | 14.525 ms | 27.91 dB | 0/255 | 1.00× |
+| **TCU bf16** | 16 | 878,168 | 2,642,005 | 0.332 | 13.210 ms | 27.91 dB | 0/255 | **1.10× faster** |
+| TCU fp16 | 16 | 1,814,859 | 5,795,971 | 0.313 | 28.980 ms | 27.92 dB | 0/255 | 2.00× slower |
+| scalar fp32 | 32 | 2,465,508 | 7,023,483 | 0.351 | 35.117 ms | 29.38 dB | 0/255 | 1.00× |
+| **TCU bf16** | 32 | 1,568,833 | 4,455,746 | 0.352 | 22.279 ms | 29.37 dB | 0/255 | **1.58× faster** |
+
+**Decode + TEX render** (Step 7, `TEX=1`), a 64×64 TCU bf16 decode, then a 256×256 render:
+
+| H | Instructions (both kernels) | Cycles (both kernels) | Decode kernel (200 MHz) | Render kernel (200 MHz) | Render vs TEX model |
+|---|---:|---:|---:|---:|---|
+| 16 | 1,238,632 | 4,552,695 | 2,683,927 cycles = 13.420 ms | 1,868,768 cycles = 9.344 ms | 0 of 65,536 pixels differ |
+| 32 | 1,929,297 | 6,326,373 | 4,457,574 cycles = 22.288 ms | 1,868,799 cycles = 9.344 ms | 0 of 65,536 pixels differ |
+
+The render adds 360,464 instructions at both widths: it does not depend on the network. The
+render kernel makes 16× the decode's pixels in fewer cycles, about 28.5 cycles per pixel against
+655 for the H = 16 decode. The decode kernel is the same code in both builds, but with `TEX=1` it
+is 1.6% slower at H = 16 (2,683,927 vs 2,642,005 cycles). The `TEX=1` binary also holds
+`kernel_render`, so the decode's constants and code sit at other addresses and map to other
+cache sets.
+
+![The 64×64 decode, enlarged 4× with nearest-neighbor, next to the 256×256 render of the texture unit, for H = 16 and H = 32](expected/a12/tex_render.png)
+
+From left to right: the 64×64 decode at H = 16 (each texel drawn as a 4×4 block), the texture
+unit's 256×256 bilinear render of it, and the same pair at H = 32.
+
+**Magnify with TEX or decode at full size** (H = 16). The TEX rows decode 64×64 and render at
+R×R. The direct rows run the decoder alone at the output size (`-w N -h N`, no `TEX`); at
+128×128 and 256×256 its device-vs-CPU check passes with a largest difference of 1/255.
+Render-kernel cycles are the total minus the 2,683,927-cycle decode, which is the same in every
+`TEX=1` run. Times are at 200 MHz.
+
+| Output | TEX path: total cycles | Render kernel | Direct TCU decode: cycles | Direct / TEX |
+|---|---:|---:|---:|---:|
+| 64×64 | 2,792,606 (13.963 ms) | 108,679 | 2,642,005 (13.210 ms) | 0.95× |
+| 128×128 | 3,151,863 (15.759 ms) | 467,936 | 10,627,537 (53.138 ms) | 3.37× |
+| 256×256 | 4,552,695 (22.763 ms) | 1,868,768 | 42,346,926 (211.735 ms) | 9.30× |
+| 512×512 | 10,156,023 (50.780 ms) | 7,472,096 | — | — |
+| 1024×1024 | 32,569,335 (162.847 ms) | 29,885,408 | — | — |
 
 ![Cycles and instructions per variant](expected/a12/perf.png)
 
@@ -219,24 +353,38 @@ Plot your own runs with `python3 $TUTORIAL/Exercises/tools/plot_perf.py label=ru
   `train_mlp.py` and `NT_NFEAT`/`nt_make_features()` in `neural_tex_math.h` must change together,
   and the feature count must stay a multiple of `tileK`. Which buys more PSNR per cycle?
 - Decode the texture where it is used: in Assignment 11's ray-casting scene, evaluate the network
-  at each hit point's `(u, v)` on a sphere instead of reading a stored texture.
+  at each hit point's `(u, v)` on a sphere instead of reading a stored texture. Compare the cost
+  with decoding once and sampling the result through the texture unit, as in Step 7.
+- Minify instead of magnify: render at `-r 16`, where a single level-0 bilinear sample skips
+  most texels. Build the decoded texture's mip chain, point each `VX_DCR_TEX_MIPOFF(lod)` at its
+  level, and pick the level in `kernel_render` (`<vx_tex_lod.h>`). Extend the host check to
+  sample the same level.
 
 ## Questions
 
 1. The tensor core removes almost all of the matmul instructions, yet at H = 16 the kernel is only
-   1.21× faster than scalar. Use `--perf=1`'s instruction mix to find where the remaining time
-   goes (features, local-memory round trip, packing). Why does the speedup grow to 1.77× at H = 32?
+   1.10× faster than scalar. Use `--perf=1`'s instruction mix to find where the remaining time
+   goes (features, local-memory round trip, packing). Why does the speedup grow to 1.58× at H = 32?
 2. Why does loading the bias with `ldm = 0` work, and what would it cost to add the bias with the
    lanes after `store_matrix_sync` instead?
 3. fp16 activations give the same quality (27.92 vs 27.91 dB; pixels differ from bf16 by at
-   most 2/255) but are 1.85× *slower* than scalar. Look at `nt_pack()` in
+   most 2/255) but are 2.00× *slower* than scalar. Look at `nt_pack()` in
    `neural_tex_math.h` for both formats: what does each conversion cost on a core without a
    hardware fp32→fp16 instruction?
-4. Doubling H from 16 to 32 costs 1.69× the cycles on the tensor core and 2.47× on the scalar path.
+4. Doubling H from 16 to 32 costs 1.69× the cycles on the tensor core and 2.42× on the scalar path.
    Explain the difference from how each path scales with the layer width.
 5. The network stores 1,190 bytes instead of 12,288. At what image size, network size and decode
    cost would a neural texture beat a block-compressed texture (e.g. 4 bits per texel) on memory
    traffic and on quality?
+6. **Decode small, magnify with TEX.** In Step 7 the texture unit makes 16× the decode's pixels in
+   fewer cycles than the decode. Run the decoder directly at the render size (`-w 256 -h 256`,
+   no `TEX`) and compare its kernel cycles with the 64×64 decode plus the 256×256 render. When is
+   decoding small and magnifying with the texture unit the better design, and when is decoding
+   every output pixel worth its cost? Think about how each cost grows with the output size, and
+   about a texture seen at many sizes in one frame. What does magnification cost in image quality?
+   Compare the direct 256×256 decode (`neural_tex_out.ppm`) with the render
+   (`neural_tex_render.ppm`), and consider what the network computes between the 64×64 samples it
+   was trained on.
 
 ---
 

@@ -3,6 +3,8 @@
 > Targets Vortex release [v3.0](https://github.com/vortexgpgpu/vortex/releases/tag/v3.0).
 > Assignment 11 needs the RTU performance counters, which are on `master` from commit
 > [`50cb17454`](https://github.com/vortexgpgpu/vortex/commit/50cb17454); its Setup says how to check it out.
+> Assignment 12 needs the texture unit's software model, on `master` at commit
+> [`8554c4889`](https://github.com/vortexgpgpu/vortex/commit/8554c4889); its Setup says how to check it out.
 
 Twelve hands-on assignments, grouped by topic. Each one is self-contained. Pick a category
 that matches your interests, or follow the numbers.
@@ -64,7 +66,7 @@ git apply <path-to-this-repo>/Exercises/patches/<patch>
 |---|---|---|---|---|
 | 10 | [Async tile staging with DXA](assignment10.md) | an sgemm that stages tiles with async copies and barriers | SimX | 2 h |
 | 11 | [Ray-tracing unit performance analysis](assignment11.md) | a BVH-width and RTU-sizing study | SimX | 2 h |
-| 12 | [Neural texture on the tensor core](assignment12.md) | an MLP texture decoder on the tensor core | SimX | 2 h |
+| 12 | [Neural texture on the tensor core](assignment12.md) | an MLP texture decoder on the tensor core, rendered through the texture unit | SimX | 2.5 h |
 
 ## Tools
 

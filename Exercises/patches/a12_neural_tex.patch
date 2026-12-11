@@ -1,9 +1,9 @@
 diff --git a/tests/regression/neural_tex/Makefile b/tests/regression/neural_tex/Makefile
 new file mode 100644
-index 0000000..5e1e2fa
+index 0000000..73f2b2e
 --- /dev/null
 +++ b/tests/regression/neural_tex/Makefile
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,39 @@
 +ROOT_DIR := $(realpath ../../..)
 +include $(ROOT_DIR)/config.mk
 +
@@ -28,6 +28,14 @@ index 0000000..5e1e2fa
 +ifeq ($(SCALAR),1)
 +VX_CFLAGS += -DNEURAL_TEX_SCALAR
 +CXXFLAGS  += -DNEURAL_TEX_SCALAR
++endif
++
++# TEX=1 adds pass 2: the texture unit renders the decoded texture, magnified
++# with bilinear filtering (needs the TEX extension in the hardware config).
++ifeq ($(TEX),1)
++CONFIGS := $(if $(findstring -DVX_CFG_EXT_TEX_ENABLE,$(CONFIGS)),$(CONFIGS),$(CONFIGS) -DVX_CFG_EXT_TEX_ENABLE)
++VX_CFLAGS += -DNEURAL_TEX_RENDER -I$(VORTEX_HOME)/sw/common -I$(THIRD_PARTY_DIR)
++CXXFLAGS  += -DNEURAL_TEX_RENDER -I$(VORTEX_HOME)/sw/common -I$(THIRD_PARTY_DIR)
 +endif
 +
 +OPTS ?= -w 64 -h 64
@@ -11336,10 +11344,10 @@ HcmV?d00001
 
 diff --git a/tests/regression/neural_tex/common.h b/tests/regression/neural_tex/common.h
 new file mode 100644
-index 0000000..09a2f25
+index 0000000..cf2e73c
 --- /dev/null
 +++ b/tests/regression/neural_tex/common.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,25 @@
 +#ifndef _COMMON_H_
 +#define _COMMON_H_
 +
@@ -11358,15 +11366,19 @@ index 0000000..09a2f25
 +  uint64_t w1_addr, b1_addr;
 +  uint64_t w2_addr, b2_addr;
 +  uint64_t dst_addr;
++  // TEX=1 render pass: out = the decoded texture, sampled by the texture unit
++  uint32_t out_width, out_height;
++  uint32_t deltaX, deltaY;      // texel step per output pixel, TEX_FXD_FRAC fixed point
++  uint64_t out_addr;
 +} kernel_arg_t;
 +
 +#endif
 diff --git a/tests/regression/neural_tex/kernel.cpp b/tests/regression/neural_tex/kernel.cpp
 new file mode 100644
-index 0000000..e32e829
+index 0000000..961fd14
 --- /dev/null
 +++ b/tests/regression/neural_tex/kernel.cpp
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,150 @@
 +// Neural texture decoder: a 16 -> H -> H -> 3 MLP on Fourier features of
 +// (u,v) replaces the texture lookup. One warp decodes TILE_M pixels at a time:
 +// the pixel rows are the M dimension of the TCU matmul, the layer width is N
@@ -11499,16 +11511,36 @@ index 0000000..e32e829
 +}
 +
 +#endif
++
++#ifdef NEURAL_TEX_RENDER
++#include <vx_graphics.h>
++
++// Pass 2 (TEX=1): render the decoded texture at out_width x out_height. Each
++// thread owns one output pixel and asks the texture unit for a bilinear sample
++// at its pixel center; the unit fetches the four texels through its own cache
++// and filters them. Stage 0 is bound to the decode output by the host.
++__kernel void kernel_render(kernel_arg_t* __UNIFORM__ arg) {
++  // TODO(student): find this thread's output pixel (gx, gy) in the 2D grid
++  // (blockIdx, blockDim, threadIdx) and return if it is outside out_width x out_height.
++  // Its center in texture space is half a step plus one step per pixel, in the unit's
++  // fixed-point coordinates: u = deltaX / 2 + deltaX * gx (v likewise with deltaY, gy).
++  // Sample stage 0 at level 0 with vortex::graphics::vx_tex(0, u, v, 0) and store the
++  // texel to out_addr, row-major with out_width pixels per row.
++  (void)arg;
++}
++#endif
 diff --git a/tests/regression/neural_tex/main.cpp b/tests/regression/neural_tex/main.cpp
 new file mode 100644
-index 0000000..5123f3c
+index 0000000..a372575
 --- /dev/null
 +++ b/tests/regression/neural_tex/main.cpp
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,392 @@
 +// neural_tex host: uploads the fp16 MLP weights produced by train_mlp.py,
 +// decodes a WxH image on the device, compares it against a CPU evaluation of
 +// the same quantized network (bit-level tolerance) and against the original
-+// texture (PSNR), and writes both images as PPM.
++// texture (PSNR), and writes both images as PPM. With TEX=1 it then binds the
++// decoded image to the texture unit, renders it at R x R (-r) with bilinear
++// filtering, and checks every pixel against the software TEX model (gfx_sw).
 +#include "common.h"
 +#include "neural_tex_math.h"
 +#ifndef NEURAL_TEX_WEIGHTS_H
@@ -11518,12 +11550,20 @@ index 0000000..5123f3c
 +#include <tensor_cfg.h>
 +#include <vortex2.h>
 +#include <algorithm>
++#include <VX_types.h>
++#include <cinttypes>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstring>
 +#include <iostream>
 +#include <string>
 +#include <vector>
++#ifdef NEURAL_TEX_RENDER
++#include <VX_types.h>
++#include <vx_gfx_abi.h>
++#include <gfx_dcr.h>
++#include <gfx_sw.h>
++#endif
 +
 +#define RT_CHECK(_expr)                                      \
 +  do {                                                       \
@@ -11548,6 +11588,12 @@ index 0000000..5123f3c
 +static uint32_t W = NT_TEX_W, H = NT_TEX_H;
 +static std::string out_path = "neural_tex_out.ppm";
 +static std::string ref_path = "neural_tex_ref.ppm";
++#ifdef NEURAL_TEX_RENDER
++static uint32_t R = 256;  // render size of the TEX pass (R x R)
++static std::string render_path = "neural_tex_render.ppm";
++static vx_kernel_h render_kernel = nullptr;
++static vx_buffer_h out_buf = nullptr;
++#endif
 +
 +static vx_device_h device = nullptr;
 +static vx_queue_h queue = nullptr;
@@ -11558,6 +11604,10 @@ index 0000000..5123f3c
 +
 +static void cleanup() {
 +  for (auto b : bufs) if (b) vx_buffer_release(b);
++#ifdef NEURAL_TEX_RENDER
++  if (out_buf) vx_buffer_release(out_buf);
++  if (render_kernel) vx_kernel_release(render_kernel);
++#endif
 +  if (kernel) vx_kernel_release(kernel);
 +  if (module_) vx_module_release(module_);
 +  if (queue) vx_queue_release(queue);
@@ -11574,7 +11624,10 @@ index 0000000..5123f3c
 +    else if (a == "-h" && i + 1 < argc) H = std::stoi(argv[++i]);
 +    else if (a == "-k" && i + 1 < argc) kernel_file = argv[++i];
 +    else if (a == "-o" && i + 1 < argc) out_path = argv[++i];
-+    else { std::cout << "usage: [-w width] [-h height] [-k kernel] [-o out.ppm]\n"; exit(a == "-?" ? 0 : -1); }
++#ifdef NEURAL_TEX_RENDER
++    else if (a == "-r" && i + 1 < argc) R = std::stoi(argv[++i]);
++#endif
++    else { std::cout << "usage: [-w width] [-h height] [-k kernel] [-o out.ppm] [-r render size, TEX=1]\n"; exit(a == "-?" ? 0 : -1); }
 +  }
 +}
 +
@@ -11628,6 +11681,18 @@ index 0000000..5123f3c
 +  std::cout << "path: TCU wmma (" << vt::NT_ITYPE::name << " x " << vt::NT_ITYPE::name << " -> fp32), tile M=" << cfg::tileM << " N=" << cfg::tileN << " K=" << cfg::tileK << std::endl;
 +#else
 +  std::cout << "path: scalar FMA (fp32)" << std::endl;
++#endif
++#ifdef NEURAL_TEX_RENDER
++  if (!(isa_flags & VX_ISA_EXT_TEX)) {
++    std::cout << "TEX extension not supported!" << std::endl;
++    cleanup();
++    return -1;
++  }
++  if ((W & (W - 1)) || (H & (H - 1)) || R == 0) {
++    std::cout << "Error: the TEX pass needs a power-of-two texture (-w/-h) and -r > 0" << std::endl;
++    cleanup();
++    return -1;
++  }
 +#endif
 +  std::cout << "MLP: " << NT_L0_K << " -> " << NT_HIDDEN << " -> " << NT_HIDDEN << " -> 3 (padded to " << NT_L2_N << "), image " << W << "x" << H << std::endl;
 +
@@ -11685,13 +11750,82 @@ index 0000000..5123f3c
 +#endif
 +
 +  std::cout << "launch kernel: " << num_blocks << " blocks x " << NT << " threads, lmem/block=" << li.lmem_size << " B" << std::endl;
++  // FPGA kernel execution time: the core's cycle counter advances only while the
++  // core is busy, so its change across a launch is that kernel's cycles on the device.
++  uint64_t clock_mhz = 0;
++  RT_CHECK(vx_device_query(device, VX_CAPS_CLOCK_RATE, &clock_mhz));
++  auto device_cycles = [&]() {
++    uint64_t c = 0;
++    RT_CHECK(vx_device_mpm_query(device, 0, VX_CSR_MCYCLE, 0xffffffff, &c));
++    return c;
++  };
++  auto report = [&](const char* what, uint32_t w, uint32_t h, uint64_t cycles) {
++    printf("kernel %s %ux%u: %" PRIu64 " cycles = %.3f ms at %" PRIu64 " MHz\n",
++           what, w, h, cycles, (double)cycles / (double)clock_mhz / 1000.0, clock_mhz);
++  };
 +  vx_event_h launch_ev = nullptr, read_ev = nullptr;
++  const uint64_t c_decode = device_cycles();
 +  RT_CHECK(vx_enqueue_launch(queue, &li, 0, nullptr, &launch_ev));
 +  std::vector<uint32_t> h_dst(num_blocks * TILE_M);
 +  RT_CHECK(vx_enqueue_read(queue, h_dst.data(), bufs[6], 0, h_dst.size() * sizeof(uint32_t), 1, &launch_ev, &read_ev));
 +  RT_CHECK(vx_event_wait_value(read_ev, 1, VX_TIMEOUT_INFINITE));
++  report("decode", W, H, device_cycles() - c_decode);
 +  vx_event_release(read_ev);
 +  vx_event_release(launch_ev);
++
++#ifdef NEURAL_TEX_RENDER
++  // Pass 2: bind the decoded image to TEX stage 0 and render it at R x R.
++  // The texture unit reads the decode output in place: no copy, no format change.
++  // The RGBA8 words go in as A8R8G8B8; bilinear filtering treats the four
++  // channels alike, so the byte order comes back unchanged.
++  if (kernel_arg.dst_addr % 64) {
++    std::cout << "Error: texture base must be 64-byte aligned" << std::endl;
++    cleanup();
++    return -1;
++  }
++  uint32_t logw = 0, logh = 0;
++  while ((1u << logw) < W) ++logw;
++  while ((1u << logh) < H) ++logh;
++  RT_CHECK(vx_module_get_kernel(module_, "kernel_render", &render_kernel));
++  RT_CHECK(vx_buffer_create(device, R * R * sizeof(uint32_t), VX_MEM_WRITE, &out_buf));
++  RT_CHECK(vx_buffer_address(out_buf, &kernel_arg.out_addr));
++  kernel_arg.out_width  = R;
++  kernel_arg.out_height = R;
++  kernel_arg.deltaX = ((uint32_t)1 << TEX_FXD_FRAC) / R;
++  kernel_arg.deltaY = ((uint32_t)1 << TEX_FXD_FRAC) / R;
++  // TODO(student): bind the decoded image to TEX stage 0 with
++  // vx_enqueue_dcr_write(queue, <VX_DCR_TEX_*>, value, 0, nullptr, nullptr):
++  //   STAGE        : select stage 0 (the writes after it go to that stage)
++  //   DIM          : W x H texels, width | height << 16
++  //   FORMAT       : VX_TEX_FORMAT_A8R8G8B8 (the decode writes one 32-bit word per pixel)
++  //   WRAP         : VX_TEX_WRAP_CLAMP in u (low half) and v (high half)
++  //   FILTER       : VX_TEX_FILTER_BILINEAR
++  //   ADDR         : kernel_arg.dst_addr, in 64-byte units
++  //   BORDER, LAYER_STRIDE : 0
++  //   MIPOFF(lod)  : one level, so every entry 0..VX_TEX_LOD_MAX is 0
++  // The registers are listed in VX_types.toml ([dcr_tex]); VX_DCR_TEX_MIPOFF() is in gfx_dcr.h.
++
++  vx_launch_info_t ri = {};
++  ri.struct_size  = sizeof(ri);
++  ri.kernel       = render_kernel;
++  ri.args_host    = &kernel_arg;
++  ri.args_size    = sizeof(kernel_arg);
++  ri.ndim         = 2;
++  ri.block_dim[0] = (uint32_t)NT;
++  ri.block_dim[1] = 1;
++  ri.grid_dim[0]  = (R + (uint32_t)NT - 1) / (uint32_t)NT;
++  ri.grid_dim[1]  = R;
++  std::cout << "launch render: " << R << "x" << R << " through TEX (bilinear)" << std::endl;
++  vx_event_h render_ev = nullptr, rread_ev = nullptr;
++  const uint64_t c_render = device_cycles();
++  RT_CHECK(vx_enqueue_launch(queue, &ri, 0, nullptr, &render_ev));
++  std::vector<uint32_t> h_out(R * R);
++  RT_CHECK(vx_enqueue_read(queue, h_out.data(), out_buf, 0, h_out.size() * sizeof(uint32_t), 1, &render_ev, &rread_ev));
++  RT_CHECK(vx_event_wait_value(rread_ev, 1, VX_TIMEOUT_INFINITE));
++  report("render", R, R, device_cycles() - c_render);
++  vx_event_release(rread_ev);
++  vx_event_release(render_ev);
++#endif
 +
 +  // CPU evaluation of the same quantized network (fp16 activations on the TCU path)
 +  std::cout << "verify against CPU reference" << std::endl;
@@ -11745,6 +11879,45 @@ index 0000000..5123f3c
 +  }
 +  write_ppm(out_path, dev_rgb, W, H);
 +  std::cout << "wrote " << out_path << std::endl;
++
++#ifdef NEURAL_TEX_RENDER
++  // Every rendered pixel against the software model of the texture unit,
++  // sampling the same decoded texels: the match must be exact.
++  {
++    gfx_sw::TexState st = {};
++    st.base    = (uint64_t)(uintptr_t)h_dst.data();
++    st.logdim  = (logh << 16) | logw;
++    st.format  = VX_TEX_FORMAT_A8R8G8B8;
++    st.filter  = VX_TEX_FILTER_BILINEAR;
++    st.wrap    = (VX_TEX_WRAP_CLAMP << 16) | VX_TEX_WRAP_CLAMP;
++    st.width   = W;
++    st.height  = H;
++    st.levels  = 1;
++    st.swizzle = 0u | (1u << 3) | (2u << 6) | (3u << 9);
++    gfx_sw::tex_packed_pitches(st, 0);
++    int tex_errors = 0;
++    std::vector<uint8_t> out_rgb(R * R * 3);
++    for (uint32_t y = 0; y < R; ++y) {
++      for (uint32_t x = 0; x < R; ++x) {
++        const int32_t fu = (int32_t)((kernel_arg.deltaX >> 1) + kernel_arg.deltaX * x);
++        const int32_t fv = (int32_t)((kernel_arg.deltaY >> 1) + kernel_arg.deltaY * y);
++        const uint32_t want = gfx_sw::tex_sample_sw_layer(st, fu, fv, 0, 0, VX_TEX_FILTER_BILINEAR);
++        const uint32_t got = h_out[y * R + x];
++        if (got != want) {
++          if (tex_errors < 8)
++            printf("  render mismatch at (%u,%u): device=0x%08x model=0x%08x\n", x, y, got, want);
++          ++tex_errors;
++        }
++        for (int c = 0; c < 3; ++c)
++          out_rgb[(y * R + x) * 3 + c] = (uint8_t)(got >> (8 * c));
++      }
++    }
++    printf("render vs TEX model: %d of %u pixels differ\n", tex_errors, R * R);
++    errors += tex_errors;
++    write_ppm(render_path, out_rgb, R, R);
++    std::cout << "wrote " << render_path << std::endl;
++  }
++#endif
 +
 +  cleanup();
 +  if (errors != 0) {
