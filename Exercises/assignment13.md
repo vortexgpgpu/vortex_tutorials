@@ -33,7 +33,7 @@ UltraRAMs and 1,248 DSP slices, enough for a Vortex core with a tensor core and 
 200 MHz (§3). The CPU and the GPU share the same 4 GB of DDR4, as in a laptop or phone GPU, so the
 weights and the decoded image never cross a bus, and `xmutil loadapp` swaps the GPU image in
 seconds without a reboot. The part is in Vivado's free Standard tier, so you can rebuild an image
-yourself ([UG973](https://docs.amd.com/r/en-US/ug973-vivado-release-notes-install-license/Supported-Devices)).
+yourself ([UG973](https://docs.amd.com/r/2025.2-English/ug973-vivado-release-notes-install-license/Supported-Devices)).
 The kit is sold by AMD and by distributors such as
 [DigiKey](https://www.digikey.com/en/products/detail/amd/SK-KV260-G/13985269) and
 [Avnet](https://www.avnet.com/shop/us/products/xilinx/sk-kv260-g-3074457345645974711), with lead
