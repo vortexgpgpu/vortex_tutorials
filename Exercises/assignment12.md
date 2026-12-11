@@ -87,8 +87,8 @@ The patch adds `tests/regression/neural_tex`:
 | `assets/monalisa.png` | the source image (public domain) | — |
 | `neural_tex_weights.h`, `neural_tex_weights_h32.h` | trained weights for H = 16 and 32 | — |
 | `neural_tex_math.h`, `neural_tex_fp16.h` | features, 16-bit packing | — |
-| `main.cpp` | host: upload weights, launch, check against a CPU model, PSNR, image out; the TEX render launch and its check against the TEX software model (`TEX=1`) | `lmem_size`, the TEX binding |
-| `kernel.cpp` | features, output packing, the scalar baseline (`SCALAR=1`) | `layer_tcu`, local-memory layout, `kernel_render` |
+| `main.cpp` | host: upload weights, launch, check against a CPU model, PSNR, image out; the render launch and its check against the TEX software model (`RENDER=1`) | `lmem_size`, the TEX binding |
+| `kernel.cpp` | features, output packing, the scalar decode, the software sampler | `layer_tcu`, local-memory layout, the `vx_tex` sample, `kernel_render` |
 
 All runs below use the GPU of the Vortex image for the **AMD Kria KV260** board, the
 configuration that fits that board's FPGA: one core, 4 warps of 8 threads, the tensor core,
@@ -97,9 +97,11 @@ divide/square-root units, and one SFU lane. With 8 threads per warp the bf16 til
 M×N×K = 8×8×16. (Assignment 13 runs this same test on the board.)
 
 ```bash
-export CONFIGS="-DVX_CFG_NUM_THREADS=8 -DVX_CFG_EXT_TCU_ENABLE -DVX_CFG_NUM_FPU_LANES=4 \
-  -DVX_CFG_FDIV_PE_RATIO=4 -DVX_CFG_FSQRT_PE_RATIO=4 -DVX_CFG_EXT_TEX_ENABLE \
-  -DVX_CFG_EXT_TEX_FMT_DISABLE -DVX_CFG_NUM_SFU_LANES=1"
+export BASE="-DVX_CFG_NUM_THREADS=8 -DVX_CFG_NUM_FPU_LANES=4 -DVX_CFG_FDIV_PE_RATIO=4 \
+  -DVX_CFG_FSQRT_PE_RATIO=4 -DVX_CFG_NUM_SFU_LANES=1"
+export EXT_TCU="-DVX_CFG_EXT_TCU_ENABLE"
+export EXT_TEX="-DVX_CFG_EXT_TEX_ENABLE -DVX_CFG_EXT_TEX_FMT_DISABLE"
+export CONFIGS="$BASE $EXT_TCU $EXT_TEX"        # the KV260 GPU
 make -s third_party && make -s -C sw/kernel
 make -s -C sim/simx && make -s -C sw/runtime/stub && make -s -C sw/runtime/simx
 ```
@@ -107,19 +109,33 @@ make -s -C sim/simx && make -s -C sw/runtime/stub && make -s -C sw/runtime/simx
 Only SimX is needed here, so build these targets rather than a full `make -s`. `blackbox.sh`
 rebuilds the simulator itself when `CONFIGS` changes.
 
-> `SCALAR`, `WEIGHTS` and `TEX` select variants of the test. Pass them as **environment
-> variables** (as below), not as `make` arguments: `blackbox.sh` rebuilds the app when `--perf`
-> is on, and only the environment survives that rebuild.
+**The hardware picks the code.** The test is one source for every Vortex machine. It reads the
+GPU's extensions from the configuration and compiles the matching path:
+
+| Extension in `CONFIGS` | Present | Absent |
+|---|---|---|
+| tensor core, `$EXT_TCU` | the decode runs on the tensor core (`#if VX_CFG_EXT_TCU_ENABLED`) | the decode runs on plain fp32 FMAs, one pixel per thread |
+| texture unit, `$EXT_TEX` | the render samples through the unit (`vx_tex`) | the render samples in software on the cores (`gfx_sw`, the unit's own filter math) |
+
+So the scalar baseline is the same GPU without its tensor core, and Step 9 measures what each
+extension buys by removing it.
+
+> `WEIGHTS` and `RENDER` select variants of the test. Pass them, and a `CONFIGS` that differs
+> from the exported one, as **environment variables** (as below), not as `make` arguments:
+> `blackbox.sh` rebuilds the app when `--perf` is on, and only the environment survives that
+> rebuild.
 
 ## Part A: The tensor-core decoder (SimX)
 
 ### Step 1: Run the scalar baseline
 
-The scalar path evaluates the same quantized network with plain fp32 FMAs, one pixel per thread:
+The scalar path evaluates the same quantized network with plain fp32 FMAs, one pixel per thread.
+It is what the test compiles for a GPU without a tensor core, so run it on the KV260 GPU with the
+tensor core removed (`blackbox.sh` rebuilds SimX for it):
 
 ```bash
-SCALAR=1 make -C tests/regression/neural_tex
-SCALAR=1 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64"
+CONFIGS="$BASE $EXT_TEX" make -C tests/regression/neural_tex
+CONFIGS="$BASE $EXT_TEX" ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64"
 ```
 
 It prints the device-vs-CPU check, the PSNR against the original image, and `PERF:` counters, and
@@ -190,30 +206,31 @@ Run the H = 32 network with both paths and compare quality and speed:
 make -C tests/regression/neural_tex clean
 WEIGHTS=neural_tex_weights_h32.h make -C tests/regression/neural_tex
 WEIGHTS=neural_tex_weights_h32.h ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64"
-# and the same with SCALAR=1 WEIGHTS=neural_tex_weights_h32.h
+# and the same without the tensor core: CONFIGS="$BASE $EXT_TEX" WEIGHTS=neural_tex_weights_h32.h
 ```
 
 ### Step 7: Render through the texture unit
 
-`TEX=1` adds a second pass. After the decode, the host binds the decoded 64×64 image to TEX
+`RENDER=1` adds a second pass. After the decode, the host binds the decoded 64×64 image to TEX
 stage 0 and launches `kernel_render` on a 256×256 grid, one thread per output pixel. Every
-thread samples the texture at its pixel center with `vx_tex`; the texture unit filters
-bilinearly between the four nearest texels. The host then samples the same texture with the
-unit's software model (`gfx_sw::tex_sample_sw_layer`) and compares every rendered pixel. The
-match must be exact. This step needs your decoder from Steps 3–5: the texture unit samples
-whatever the decode wrote.
+thread samples the texture at its pixel center with `vx_tex` (through `sample()`); the texture
+unit filters bilinearly between the four nearest texels. The host then samples the same texture
+with the unit's software model (`gfx_sw::tex_sample_sw_layer`) and compares every rendered pixel.
+The match must be exact. This step needs your decoder from Steps 3–5: the texture unit samples
+whatever the decode wrote. (On a GPU without the unit, `sample()` runs that same software model
+on the cores instead; Step 9 uses it.)
 
 Build and run the handout render pass:
 
 ```bash
 make -C tests/regression/neural_tex clean
-TEX=1 make -C tests/regression/neural_tex
-TEX=1 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64 -r 256"
+RENDER=1 make -C tests/regression/neural_tex
+RENDER=1 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64 -r 256"
 ```
 
 The decode still passes, but the run ends in `FAILED!` with `render vs TEX model: 65536 of 65536
 pixels differ`: `kernel_render` writes nothing yet, so every device pixel reads `0xbaadf00d`,
-SimX's fill pattern for memory nobody wrote. Fill in the two TODOs:
+SimX's fill pattern for memory nobody wrote. Fill in the TODOs:
 
 1. **The TEX binding** in `main.cpp`. Write the stage-0 registers with
    `vx_enqueue_dcr_write`: select the stage (`VX_DCR_TEX_STAGE`), then the size (`DIM`,
@@ -222,11 +239,14 @@ SimX's fill pattern for memory nobody wrote. Fill in the two TODOs:
    (`kernel_arg.dst_addr` in 64-byte units), a zero border color and layer stride, and every
    mip offset `VX_DCR_TEX_MIPOFF(0 … VX_TEX_LOD_MAX)` (one level, so all 0). The texture unit
    reads the decode output in place: there is no copy and no format conversion.
-2. **`kernel_render`** in `kernel.cpp`. Find the thread's output pixel `(gx, gy)` in the 2D
+2. **The sample** in `kernel.cpp`: the texture-unit branch of `sample()` returns
+   `vortex::graphics::vx_tex(0, u, v, 0)` (stage 0, level 0). The other branch, for a GPU
+   without the unit, is given.
+3. **`kernel_render`** in `kernel.cpp`. Find the thread's output pixel `(gx, gy)` in the 2D
    grid and return if it is outside `out_width × out_height`. Texture coordinates are fixed
    point, with `TEX_FXD_FRAC` fraction bits; `deltaX` and `deltaY` are one output pixel's step.
-   The pixel center is `u = deltaX/2 + deltaX·gx` (the same for `v`). Call
-   `vortex::graphics::vx_tex(0, u, v, 0)` (stage 0, level 0) and store the texel to `out_addr`.
+   The pixel center is `u = deltaX/2 + deltaX·gx` (the same for `v`). Sample it with
+   `sample(arg, u, v)` and store the texel to `out_addr`.
 
 If the render still reads `0xbaadf00d` everywhere once `kernel_render` is written, the binding is
 missing: an unbound stage samples address 0, which nothing has written.
@@ -234,11 +254,11 @@ missing: an unbound stage samples address 0, which nothing has written.
 Rebuild and run with H = 16 and H = 32:
 
 ```bash
-make -C tests/regression/neural_tex clean && TEX=1 make -C tests/regression/neural_tex
-TEX=1 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64 -r 256"
+make -C tests/regression/neural_tex clean && RENDER=1 make -C tests/regression/neural_tex
+RENDER=1 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64 -r 256"
 make -C tests/regression/neural_tex clean
-TEX=1 WEIGHTS=neural_tex_weights_h32.h make -C tests/regression/neural_tex
-TEX=1 WEIGHTS=neural_tex_weights_h32.h ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64 -r 256"
+RENDER=1 WEIGHTS=neural_tex_weights_h32.h make -C tests/regression/neural_tex
+RENDER=1 WEIGHTS=neural_tex_weights_h32.h ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64 -r 256"
 ```
 
 Each run must print `render vs TEX model: 0 of 65536 pixels differ` and `PASSED!`, and writes
@@ -250,11 +270,11 @@ kernel decode 64x64: <cycles> cycles = <ms> ms at <MHz> MHz
 kernel render 256x256: <cycles> cycles = <ms> ms at <MHz> MHz
 ```
 
-The host reads the core's cycle counter (`VX_CSR_MCYCLE`, through `vx_device_mpm_query`) before
-and after each launch. The counter advances only while the core is busy, so the difference is
-that kernel's device cycles. The time is those cycles at the device clock (`VX_CAPS_CLOCK_RATE`):
+The host reads each core's cycle counter (`VX_CSR_MCYCLE`, through `vx_device_mpm_query`) before
+and after each launch. A counter advances only while its core is busy, so the difference is that
+kernel's device cycles; with several cores, the busiest one's. The time is those cycles at the device clock (`VX_CAPS_CLOCK_RATE`):
 the kernel's execution time on the GPU, not the host's wall time. Every run prints the decode
-line; `TEX=1` runs also print the render line. On SimX the clock is the simulator's default of
+line; `RENDER=1` runs also print the render line. On SimX the clock is the simulator's default of
 400 MHz, so the printed ms do not match any real device. The tables below convert the cycles at
 the KV260 image's 200 MHz kernel clock instead.
 
@@ -272,6 +292,32 @@ make -C tests/regression/neural_tex clean && make -C tests/regression/neural_tex
 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 --args="-w 64 -h 64"
 export CONFIGS="${CONFIGS% -DNEURAL_TEX_FP16}"   # back to bf16
 ```
+
+### Step 9: Evaluate the hardware extensions
+
+The tensor core and the texture unit cost area. Measure what each one buys by running the same
+source on four machines: the KV260 GPU, the same GPU without the tensor core, without the texture
+unit, and without both. The cores, warps, threads, FPU and SFU stay the same. Each run decodes
+64×64, then renders 256×256, so it shows both extensions at once. `blackbox.sh` rebuilds SimX for
+each machine:
+
+```bash
+for m in "tcu_tex|$BASE $EXT_TCU $EXT_TEX" "tcu|$BASE $EXT_TCU" "tex|$BASE $EXT_TEX" "none|$BASE"; do
+  export CONFIGS="${m#*|}"
+  make -C tests/regression/neural_tex clean
+  RENDER=1 make -C tests/regression/neural_tex
+  RENDER=1 ./ci/blackbox.sh --driver=simx --app=neural_tex --threads=8 --perf=1 \
+    --args="-w 64 -h 64 -r 256" > matrix_${m%%|*}.log 2>&1
+  grep -E '^(decode|render):|^kernel |PASSED|FAILED' matrix_${m%%|*}.log
+done
+export CONFIGS="$BASE $EXT_TCU $EXT_TEX"   # back to the KV260 GPU
+```
+
+Then do the same at H = 32 (`WEIGHTS=neural_tex_weights_h32.h`). Every run must pass, and on
+every machine the render must match the TEX software model exactly. Fill in the matrix: decode
+and render cycles, the frame (both kernels) at 200 MHz, and the speedup over the machine without
+either extension. Use the area table under *Expected results* to weigh each speedup against what
+the unit costs (Questions 7 and 8).
 
 ### Retraining (optional)
 
@@ -310,7 +356,7 @@ of 400 MHz; ignore them and convert the cycles.
 | scalar fp32 | 32 | 2,465,508 | 7,023,483 | 0.351 | 35.117 ms | 29.38 dB | 0/255 | 1.00× |
 | **TCU bf16** | 32 | 1,568,833 | 4,455,746 | 0.352 | 22.279 ms | 29.37 dB | 0/255 | **1.58× faster** |
 
-**Decode + TEX render** (Step 7, `TEX=1`), a 64×64 TCU bf16 decode, then a 256×256 render:
+**Decode + TEX render** (Step 7, `RENDER=1`), a 64×64 TCU bf16 decode, then a 256×256 render:
 
 | H | Instructions (both kernels) | Cycles (both kernels) | Decode kernel (200 MHz) | Render kernel (200 MHz) | Render vs TEX model |
 |---|---:|---:|---:|---:|---|
@@ -319,8 +365,8 @@ of 400 MHz; ignore them and convert the cycles.
 
 The render adds 360,464 instructions at both widths: it does not depend on the network. The
 render kernel makes 16× the decode's pixels in fewer cycles, about 28.5 cycles per pixel against
-655 for the H = 16 decode. The decode kernel is the same code in both builds, but with `TEX=1` it
-is 1.6% slower at H = 16 (2,683,927 vs 2,642,005 cycles). The `TEX=1` binary also holds
+655 for the H = 16 decode. The decode kernel is the same code in both builds, but with `RENDER=1` it
+is 1.6% slower at H = 16 (2,683,927 vs 2,642,005 cycles). The `RENDER=1` binary also holds
 `kernel_render`, so the decode's constants and code sit at other addresses and map to other
 cache sets.
 
@@ -330,10 +376,10 @@ From left to right: the 64×64 decode at H = 16 (each texel drawn as a 4×4 bloc
 unit's 256×256 bilinear render of it, and the same pair at H = 32.
 
 **Magnify with TEX or decode at full size** (H = 16). The TEX rows decode 64×64 and render at
-R×R. The direct rows run the decoder alone at the output size (`-w N -h N`, no `TEX`); at
+R×R. The direct rows run the decoder alone at the output size (`-w N -h N`, no `RENDER`); at
 128×128 and 256×256 its device-vs-CPU check passes with a largest difference of 1/255.
 Render-kernel cycles are the total minus the 2,683,927-cycle decode, which is the same in every
-`TEX=1` run. Times are at 200 MHz.
+`RENDER=1` run. Times are at 200 MHz.
 
 | Output | TEX path: total cycles | Render kernel | Direct TCU decode: cycles | Direct / TEX |
 |---|---:|---:|---:|---:|
@@ -342,6 +388,36 @@ Render-kernel cycles are the total minus the 2,683,927-cycle decode, which is th
 | 256×256 | 4,552,695 (22.763 ms) | 1,868,768 | 42,346,926 (211.735 ms) | 9.30× |
 | 512×512 | 10,156,023 (50.780 ms) | 7,472,096 | — | — |
 | 1024×1024 | 32,569,335 (162.847 ms) | 29,885,408 | — | — |
+
+**Extension matrix** (Step 9). The same source on the KV260 GPU with and without each
+extension. Each run is a 64×64 decode and a 256×256 render; every render matches the TEX model
+exactly (0 of 65,536 pixels differ), and the PSNR is the same on all four machines.
+
+| Machine | Decode path | Render path | Decode H=16 | Render 256² | Frame H=16 (200 MHz) | vs neither | Frame H=32 (200 MHz) | vs neither |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| TCU + TEX (KV260) | tensor core | texture unit | 2,683,927 | 1,868,768 | 4,552,695 = 22.763 ms | **2.66×** | 6,326,373 = 31.632 ms | **2.56×** |
+| TCU only | tensor core | `gfx_sw` on the cores | 2,457,829 | 9,173,304 | 11,631,133 = 58.156 ms | 1.04× | 13,331,196 = 66.656 ms | 1.22× |
+| TEX only | scalar fp32 | texture unit | 2,905,589 | 1,868,792 | 4,774,381 = 23.872 ms | 2.53× | 8,892,836 = 44.464 ms | 1.82× |
+| neither | scalar fp32 | `gfx_sw` on the cores | 2,906,116 | 9,183,114 | 12,089,230 = 60.446 ms | 1.00× | 16,208,173 = 81.041 ms | 1.00× |
+
+At H = 32 the decodes are 4,457,574 (TCU + TEX), 4,147,395 (TCU only), 7,024,028 (TEX only) and
+7,023,407 (neither) cycles; the renders do not change with H. The texture unit renders 4.9× faster
+than the software sampler running on the cores. The tensor core speeds up the decode 1.08× at
+H = 16 and 1.58× at H = 32 on the KV260 GPU, and 1.18× and 1.69× on the GPU without the texture
+unit.
+
+What each extension costs, from Beacon's estimate of the Vortex block for the KV260 (`xck26`)
+at Vortex `5263e9770` (Vivado's routed LUT counts run about 0.86–0.88× of these):
+
+| Machine | LUTs | BRAM (36 Kb) | DSPs | Deepest path (logic levels) |
+|---|---:|---:|---:|---:|
+| TCU + TEX (KV260) | 84,930 | 59.5 | 97 | 17 |
+| TCU only | 73,863 | 50.5 | 73 | 17 |
+| TEX only | 69,979 | 59.5 | 65 | 13 |
+| neither | 58,916 | 50.5 | 41 | 13 |
+
+The tensor core costs about 14,950 LUTs and 32 DSPs; the texture unit about 11,060 LUTs, 24 DSPs
+and 9 BRAMs. Together they add 44% to the block.
 
 ![Cycles and instructions per variant](expected/a12/perf.png)
 
@@ -385,6 +461,20 @@ Plot your own runs with `python3 $TUTORIAL/Exercises/tools/plot_perf.py label=ru
    Compare the direct 256×256 decode (`neural_tex_out.ppm`) with the render
    (`neural_tex_render.ppm`), and consider what the network computes between the 64×64 samples it
    was trained on.
+7. **What each extension is worth.** From your Step 9 matrix and the area table, compute each
+   unit's speedup per thousand LUTs for this workload, at H = 16 and at H = 32. The software
+   sampler runs the texture unit's own filter math: count its instructions per pixel and say which
+   parts of the unit (address generation, texel fetch, filtering) the cores have to replace. If
+   you could afford only one unit, which would you build for this application, and for an
+   application that decodes every output pixel (Question 6)?
+8. **The tensor core is faster without the texture unit.** The decode is the same binary on the
+   TCU + TEX and the TCU-only machines, yet it takes 7% fewer cycles without the texture unit
+   (decode alone: 2,459,946 vs 2,642,005 cycles). Run both with `--perf=4` (dcache) and `--perf=7`
+   (memory) and compare the dcache read hit rate and the memory requests. `layer_tcu` calls
+   `vx_fence()` around its local-memory staging. The texture unit reads memory through its own
+   cache, so with it the dcache is no longer the point of coherence
+   (`DCACHE_SHARED_LLC` in `sim/simx/constants.h`). What does a fence then have to do to the
+   dcache? Propose a change, in the kernel or in the hardware, that would recover the 7%.
 
 ---
 
