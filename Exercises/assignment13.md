@@ -23,7 +23,7 @@ What the board adds to Assignment 12:
 
 ## 2. Background: a whole GPU lab for $249
 
-<a href="https://www.amd.com/en/products/system-on-modules/kria/k26/kv260-vision-starter-kit.html"><img src="https://raw.githubusercontent.com/Xilinx/kria-apps-docs/5da0c49ad750b4681ec081d6d6d9a03a3e7c7c3f/kr260/bist/1_3/source/docs/media/KV260-Image.png" alt="The AMD Kria KV260: the K26 SOM under the fan, on its carrier card (links to the AMD product page)" width="260" align="right"></a>
+<a href="https://www.amd.com/en/products/system-on-modules/kria/k26/kv260-vision-starter-kit.html"><img src="expected/a13/kv260.jpg" alt="The AMD Kria KV260: the K26 SOM under its fan sink, on the carrier card (links to the AMD product page)" width="260" align="right"></a>
 
 The AMD Kria KV260 Vision AI Starter Kit (part SK-KV260-G, $249 MSRP; the 12 V supply is in the
 $59 accessory pack) is a complete Linux computer with an FPGA: a quad-core Arm Cortex-A53 runs
@@ -43,9 +43,9 @@ used for teaching, for example in TUM's computer-engineering lab
 university HLS course ([XUP](https://xilinx.github.io/xup_high_level_synthesis_design_flow/pbl.html)),
 and in research, where most recent KV260 papers are edge-LLM accelerators built on matrix
 multiplication, the operation of Assignment 12's layers; one decodes LLaMA2-7B at about 5
-tokens/s, limited by memory bandwidth ([DATE'25](https://doi.org/10.23919/DATE64628.2025.10993087)). *(Photo: a KV260 with its cables and camera, the K26 SOM under the fan; by AMD, from its
-[Kria apps documentation](https://github.com/Xilinx/kria-apps-docs) (MIT license). Click it for the
-[AMD product page](https://www.amd.com/en/products/system-on-modules/kria/k26/kv260-vision-starter-kit.html).)*
+tokens/s, limited by memory bandwidth ([DATE'25](https://doi.org/10.23919/DATE64628.2025.10993087)). *(Image: the K26 SOM under its fan sink, on the carrier card; © AMD, from the
+[AMD product page](https://www.amd.com/en/products/system-on-modules/kria/k26/kv260-vision-starter-kit.html),
+which a click on it opens.)*
 
 <br clear="right">
 
