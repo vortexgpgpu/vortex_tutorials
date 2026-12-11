@@ -89,9 +89,11 @@ Assignment 12:
 | `-DVX_CFG_NUM_SFU_LANES=1` | one special-function lane; TEX requests go through it |
 
 ```bash
-export CONFIGS="-DVX_CFG_NUM_THREADS=8 -DVX_CFG_EXT_TCU_ENABLE -DVX_CFG_NUM_FPU_LANES=4 \
-  -DVX_CFG_FDIV_PE_RATIO=4 -DVX_CFG_FSQRT_PE_RATIO=4 -DVX_CFG_EXT_TEX_ENABLE \
-  -DVX_CFG_EXT_TEX_FMT_DISABLE -DVX_CFG_NUM_SFU_LANES=1"
+export BASE="-DVX_CFG_NUM_THREADS=8 -DVX_CFG_NUM_FPU_LANES=4 -DVX_CFG_FDIV_PE_RATIO=4 \
+  -DVX_CFG_FSQRT_PE_RATIO=4 -DVX_CFG_NUM_SFU_LANES=1"
+export EXT_TCU="-DVX_CFG_EXT_TCU_ENABLE"
+export EXT_TEX="-DVX_CFG_EXT_TEX_ENABLE -DVX_CFG_EXT_TEX_FMT_DISABLE"
+export CONFIGS="$BASE $EXT_TCU $EXT_TEX"
 ```
 
 The display engine stays off (the default), as this assignment draws nothing on a monitor.
@@ -228,15 +230,24 @@ xbuild() { # xbuild <dir> [VAR=value ...]: one variant, host program + kernel.vx
     make -C tests/regression/neural_tex HOST_ARCH=aarch64 CXX="$CXX" || return 1
   mkdir -p a13/$1 && cp tests/regression/neural_tex/{neural_tex-aarch64,kernel.vxbin} a13/$1/
 }
-xbuild scalar_h16 SCALAR=1
+H32=WEIGHTS=neural_tex_weights_h32.h
+xbuild scalar_h16 CONFIGS="$BASE $EXT_TEX"         # no tensor core: the scalar decode
 xbuild tcu_h16
-xbuild tex_h16    TEX=1
-xbuild scalar_h32 SCALAR=1 WEIGHTS=neural_tex_weights_h32.h
-xbuild tcu_h32    WEIGHTS=neural_tex_weights_h32.h
-xbuild tex_h32    TEX=1 WEIGHTS=neural_tex_weights_h32.h
+xbuild tex_h16    RENDER=1
+xbuild scalar_h32 CONFIGS="$BASE $EXT_TEX" $H32
+xbuild tcu_h32    $H32
+xbuild tex_h32    RENDER=1 $H32
 xbuild fp16_h16   CONFIGS="$CONFIGS -DNEURAL_TEX_FP16"
+for h in h16 h32; do w=; [ $h = h32 ] && w=$H32       # Step 9: the extension matrix
+  xbuild m_tcu_$h  RENDER=1 CONFIGS="$BASE $EXT_TCU" $w
+  xbuild m_tex_$h  RENDER=1 CONFIGS="$BASE $EXT_TEX" $w
+  xbuild m_none_$h RENDER=1 CONFIGS="$BASE" $w
+done
 scp -r a13 ubuntu@kv260:
 ```
+
+  The runtime is built once, for the `tx8` GPU; each variant's `CONFIGS` only chooses which
+  paths its kernel and host program compile (Assignment 12, Setup).
 
   `-ffp-contract=off` keeps the host's CPU model of the network rounding as on the x86-64
   build you checked in Assignment 12: GCC on AArch64 otherwise fuses `a * b + c` into one
@@ -259,7 +270,7 @@ run() { (cd ~/a13/$1 && LD_LIBRARY_PATH=~/a13/lib VORTEX_DRIVER=kria ./neural_te
 step also runs once on SimX to compare:
 
 ```bash
-run scalar_h16 -w 64 -h 64      # Step 1
+run scalar_h16 -w 64 -h 64      # Step 1 (the kernel leaves the tensor core idle)
 run tcu_h16    -w 64 -h 64      # Steps 2-5, your layer_tcu
 run scalar_h32 -w 64 -h 64      # Step 6
 run tcu_h32    -w 64 -h 64
@@ -276,9 +287,21 @@ run tex_h16 -w 64 -h 64 -r 256
 run tex_h32 -w 64 -h 64 -r 256
 ```
 
-**Step 9 (this assignment only): board vs SimX, and resolution.** Run the render at
+**Step 9: evaluate the hardware extensions** (Assignment 12's Step 9). The board has one image,
+the `tx8` GPU with both units. A variant built without an extension leaves that unit idle: its
+kernel decodes with scalar FMAs, or samples with the software sampler on the cores. So the board
+measures what each unit buys in time on this chip. What it costs in area comes from Assignment 12's
+area table, or from your own image built without it (§3, Step 4). Answer Q11.
+
+```bash
+for h in h16 h32; do
+  for v in tex_$h m_tcu_$h m_tex_$h m_none_$h; do run $v -w 64 -h 64 -r 256; done
+done
+```
+
+**Step 10 (this assignment only): board vs SimX, and resolution.** Run the render at
 `-r 64, 128, 256, 512, 1024` and the decode directly at `-w/-h 64, 128, 256`, on the board and on
-SimX; record each kernel's cycles and FPGA kernel time, and answer Q6 and Q7.
+SimX; record each kernel's cycles and FPGA kernel time, and answer Q9 and Q10.
 
 ```bash
 for r in 64 128 256 512 1024; do run tex_h16 -w 64 -h 64 -r $r; done
@@ -303,17 +326,17 @@ clock from the image.
 **Board runs:** a KV260 with the `tx8` image of §3 (Vortex `5263e9770`), the `vortex-kria`
 driver and the runtime from the same commit, and the reference solution. All 13 runs `PASSED`.
 Every image the board produced is byte-identical to SimX's at the same commit, and every
-instruction count is identical. The SimX cycles are listed next to the board's for Q6.
+instruction count is identical. The SimX cycles are listed next to the board's for Q9.
 
 | Run | H | Instructions (board = SimX) | KV260 cycles | FPGA kernel time | SimX cycles | Board vs SimX |
 |---|---|---:|---:|---:|---:|---:|
 | Scalar fp32 decode | 16 | 974,455 | 3,437,766 | 17.2 ms | 2,905,051 | +18.3 % |
 | TCU bf16 decode | 16 | 878,168 | 2,862,169 | 14.3 ms | 2,642,005 | +8.3 % |
-| TCU decode, `TEX=1` build | 16 | 1,238,632 (both kernels) | 2,822,141 | 14.1 ms | 2,683,927 | +5.1 % |
+| TCU decode, `RENDER=1` build | 16 | 1,238,632 (both kernels) | 2,822,141 | 14.1 ms | 2,683,927 | +5.1 % |
 | TEX render 256² | 16 |  | 1,737,080 | 8.7 ms | 1,868,790 | −7.0 % |
 | Scalar fp32 decode | 32 | 2,465,508 | 8,429,831 | 42.1 ms | 7,023,483 | +20.0 % |
 | TCU bf16 decode | 32 | 1,568,833 | 4,611,965 | 23.1 ms | 4,455,746 | +3.5 % |
-| TCU decode, `TEX=1` build | 32 | 1,929,297 (both kernels) | 4,607,010 | 23.0 ms | 4,457,574 | +3.4 % |
+| TCU decode, `RENDER=1` build | 32 | 1,929,297 (both kernels) | 4,607,010 | 23.0 ms | 4,457,574 | +3.4 % |
 | TEX render 256² | 32 |  | 1,743,912 | 8.7 ms | 1,868,821 | −6.7 % |
 | TCU fp16 decode (Assignment 12 Step 8) | 16 | 1,814,859 | 5,972,810 | 29.9 ms | 5,795,971 | +3.1 % |
 
@@ -324,11 +347,11 @@ on every pixel.
 On the board the tensor core decodes **1.20× faster than scalar at H = 16 and 1.83× at
 H = 32**, more than SimX predicts (1.10× and 1.58×). The scalar path loses the most cycles on the
 board (+18 to +20 %), the TCU path less (+3 to +8 %), and the TEX render runs about 7 % faster
-than SimX models. Those are Q6's raw data.
+than SimX models. Those are Q9's raw data.
 
 ### Resolution sweep (on the board)
 
-Step 9 renders at five sizes from one 64² decode, and decodes directly on the tensor core at
+Step 10 renders at five sizes from one 64² decode, and decodes directly on the tensor core at
 three. All passed. At 128² and 256² the direct decode differs from the CPU model by up to 1/255,
 within the threshold.
 
@@ -348,18 +371,46 @@ The texture unit costs about 26.5 cycles per output pixel; the tensor-core decod
 At 256², decoding at 64² and magnifying takes 22.8 ms against 226.7 ms for decoding all 65,536
 pixels: **9.9× less**. The price is detail: a direct decode at 256² resolves detail the 64²
 texture doesn't have (and the network's diagonal artifacts with it), while the magnified texture
-above is smoother and softer. That is Q7.
+above is smoother and softer. That is Q10.
+
+### Extension matrix (on the board)
+
+Step 9 on the `tx8` image, with a 64×64 decode, then a 256×256 render. All 8 runs `PASSED`. Every image is
+byte-identical to SimX's, and every instruction count is the same as SimX's (Assignment 12's
+matrix). The software sampler renders the same pixels as the texture unit.
+
+| Variant (kernel uses) | Decode H=16 | Render 256² | Frame H=16 | vs neither | Decode H=32 | Render 256² | Frame H=32 | vs neither |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| tensor core + texture unit | 2,890,463 | 1,769,604 | 23.3 ms | **2.71×** | 4,620,666 | 1,745,879 | 31.8 ms | **2.76×** |
+| tensor core, software sampler | 2,925,511 | 9,186,262 | 60.6 ms | 1.04× | 4,572,664 | 9,169,253 | 68.7 ms | 1.28× |
+| scalar decode, texture unit | 3,435,290 | 1,743,276 | 25.9 ms | 2.44× | 8,413,440 | 1,740,051 | 50.8 ms | 1.73× |
+| neither | 3,432,256 | 9,192,146 | 63.1 ms | 1.00× | 8,428,646 | 9,163,695 | 88.0 ms | 1.00× |
+
+On the board the texture unit renders 5.2–5.3× faster than the software sampler (SimX: 4.9×),
+and the tensor core decodes 1.17–1.19× faster than scalar at H = 16 and 1.82–1.84× at H = 32.
+Both extensions together make the frame 2.7× faster. Assignment 12's SimX machine without the
+texture unit decodes on the tensor core 7% faster; here the tensor-core variant without the render
+is no faster, because the unit is still on the chip and the data cache still invalidates on every
+fence (Q11). Board cycles vary by a few percent from run to run (the
+`tx8` decode took 2,822,141 cycles in the table above and 2,890,463 here).
 
 ### Questions
 
-Assignment 12's questions 1–5 apply unchanged. This assignment adds two:
+Assignment 12's questions 1–5, 7 and 8 apply unchanged; its Question 6 is Q10 here, measured on
+the board. This assignment adds three:
 
-- **Q6.** Pixels and instructions match SimX, but cycles don't. Which parts of the machine does
+- **Q9.** Pixels and instructions match SimX, but cycles don't. Which parts of the machine does
   SimX model differently from the board? Does the tensor-core speedup over scalar hold on
   silicon?
-- **Q7.** The render produces 16× more pixels than the decode, for less time. Estimate the cost
+- **Q10.** The render produces 16× more pixels than the decode, for less time. Estimate the cost
   of decoding the 256×256 image directly on the tensor core. When is "decode small, then magnify
   with the texture unit" the better design, and what does it cost in image quality?
+- **Q11.** Compare your board matrix (Step 9) with Assignment 12's SimX matrix. On the board,
+  a variant without the tensor core or without the texture unit still runs on a chip that has
+  both. Which of Assignment 12's results does the board reproduce, and which one can it not show?
+  Think of Assignment 12's Question 8: what does the texture unit's presence do to the
+  tensor-core decode even when the render never uses it? What would it take to measure that on
+  the board, and is the time each unit saves worth its LUTs on the KV260?
 
 ---
 
